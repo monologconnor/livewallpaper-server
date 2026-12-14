@@ -1,0 +1,31 @@
+# LiveWallpaper Server —— 通用 docker compose 示例（不限定平台）
+# 用法：
+#   1) 把 WALLPAPER_DIR 指向你的壁纸目录（可写在同目录 .env：WALLPAPER_DIR=/srv/wallpapers）
+#   2) docker compose up -d --build
+#   3) 浏览器打开 http://<主机>:8686
+services:
+  livewallpaper-server:
+    build:
+      context: .
+      args:
+        VERSION: "1.0.0"
+    image: livewallpaper-server:1.0.0
+    container_name: livewallpaper-server
+    restart: unless-stopped
+    ports:
+      # 左侧是宿主机端口，可改成任意未被占用的端口；容器内固定 8686
+      - "8686:8686"
+    environment:
+      PORT: "8686"
+      DATA_DIR: /data
+      # 可选：日志与文件时间显示时区（容器已装 tzdata）
+      TZ: "Asia/Shanghai"
+      # 暴露到公网/不可信网络时务必打开，并换成至少 32 位的随机字符串：
+      # AUTH_TOKEN: "change-me-to-a-long-random-string"
+      # 可选：ffmpeg 不在默认 PATH 时指定
+      # FFMPEG_PATH: /usr/bin/ffmpeg
+    volumes:
+      # 配置、播放列表与视频封面（服务端写，必须可写）
+      - ./data:/data
+      # 壁纸库（服务端只读，建议 :ro）。默认取同目录 ./wallpapers，或由 .env 的 WALLPAPER_DIR 覆盖
+      - ${WALLPAPER_DIR:-./wallpapers}:/wallpapers:ro

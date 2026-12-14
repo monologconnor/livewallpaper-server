@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>LiveWallpaper NAS</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <!-- 顶栏：服务信息 + 搜索/筛选 + 操作入口 -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">LW</span>
+      <div class="brand-text">
+        <strong id="server-name">LiveWallpaper NAS</strong>
+        <small id="server-stat">连接中…</small>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <label class="field search-field">
+        <span class="sr-only">搜索壁纸</span>
+        <input id="search" type="search" placeholder="搜索文件名或路径…" autocomplete="off" spellcheck="false">
+      </label>
+      <label class="field">
+        <span class="sr-only">类型筛选</span>
+        <select id="type-filter">
+          <option value="">全部类型</option>
+          <option value="Img">图片</option>
+          <option value="Video">视频</option>
+          <option value="AnimatedImg">动图</option>
+        </select>
+      </label>
+      <label class="field">
+        <span class="sr-only">壁纸库</span>
+        <select id="root-filter">
+          <option value="">全部壁纸库</option>
+        </select>
+      </label>
+      <button id="btn-rescan" class="btn" type="button" title="重新扫描全部壁纸库">重新扫描</button>
+      <button id="btn-settings" class="btn" type="button">设置</button>
+      <button id="btn-playlists" class="btn btn-primary" type="button">
+        播放列表 <span id="playlist-count" class="pill">0</span>
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <!-- 壁纸网格 -->
+    <section id="view-wallpapers" class="view" aria-label="壁纸列表">
+      <div id="scan-hint" class="hint" hidden></div>
+      <div id="grid" class="grid"></div>
+      <p id="grid-empty" class="empty" hidden>没有匹配的壁纸。检查「设置」里的壁纸库路径，或点「重新扫描」。</p>
+      <nav class="pager" id="pager" aria-label="分页">
+        <button id="btn-prev" class="btn btn-ghost" type="button">上一页</button>
+        <span id="page-info" class="page-info">—</span>
+        <button id="btn-next" class="btn btn-ghost" type="button">下一页</button>
+      </nav>
+    </section>
+
+    <!-- 播放列表 -->
+    <section id="view-playlists" class="view view-playlists" aria-label="播放列表" hidden>
+      <aside class="pl-side">
+        <button id="btn-new-playlist" class="btn btn-primary btn-block" type="button">+ 新建播放列表</button>
+        <ul id="playlist-ul" class="pl-ul"></ul>
+        <p id="pl-empty" class="empty small" hidden>还没有播放列表</p>
+      </aside>
+
+      <div id="playlist-detail" class="pl-detail">
+        <p class="empty">选择左侧的播放列表，或新建一个。</p>
+      </div>
+    </section>
+  </main>
+
+  <!-- 多选后出现的批量操作条 -->
+  <div id="selection-bar" class="selection-bar" hidden>
+    <span>已选 <b id="selected-count">0</b> 张</span>
+    <label class="field">
+      <span class="sr-only">目标播放列表</span>
+      <select id="add-target"></select>
+    </label>
+    <button id="btn-add-selected" class="btn btn-primary" type="button">加入播放列表</button>
+    <button id="btn-new-from-selected" class="btn" type="button">新建并加入</button>
+    <button id="btn-clear-selection" class="btn btn-ghost" type="button">取消选择</button>
+  </div>
+
+  <!-- 设置对话框：编辑服务器名与 roots -->
+  <dialog id="dlg-settings" class="dialog" aria-labelledby="settings-title">
+    <form method="dialog" class="dialog-body" id="form-settings">
+      <h2 id="settings-title">设置</h2>
+      <div class="form-row">
+        <label class="form-label" for="cfg-name">服务器名称</label>
+        <input id="cfg-name" type="text" maxlength="64" autocomplete="off">
+      </div>
+      <div class="form-row">
+        <label class="form-label" for="cfg-port">端口（重启后生效）</label>
+        <input id="cfg-port" type="number" min="1" max="65535">
+      </div>
+      <div class="form-row">
+        <label class="form-label" for="cfg-maxfiles">单库扫描上限</label>
+        <input id="cfg-maxfiles" type="number" min="1" max="1000000">
+      </div>
+      <h3>壁纸库（roots）</h3>
+      <p class="dialog-tip">路径是<b>服务端</b>文件系统上的绝对路径，例如容器里的 <code>/wallpapers</code>。</p>
+      <div id="roots-editor" class="roots-editor"></div>
+      <button id="btn-add-root" class="btn btn-ghost" type="button">+ 添加壁纸库</button>
+      <p id="settings-error" class="form-error" hidden></p>
+      <div class="dialog-actions">
+        <button value="cancel" class="btn" type="submit" formnovalidate>取消</button>
+        <button id="btn-save-settings" value="save" class="btn btn-primary" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 文本输入对话框：新建/重命名播放列表、输入访问令牌 -->
+  <dialog id="dlg-text" class="dialog" aria-labelledby="text-title">
+    <form method="dialog" class="dialog-body" id="form-text">
+      <h2 id="text-title">输入</h2>
+      <label class="form-label" for="text-input" id="text-label">名称</label>
+      <input id="text-input" type="text" autocomplete="off">
+      <p id="text-error" class="form-error" hidden></p>
+      <div class="dialog-actions">
+        <button value="cancel" class="btn" type="submit" formnovalidate>取消</button>
+        <button value="ok" class="btn btn-primary" type="submit">确定</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 预览对话框：图片灯箱 / 视频播放 -->
+  <dialog id="dlg-preview" class="dialog dialog-preview" aria-labelledby="preview-title">
+    <div class="dialog-body">
+      <div class="preview-head">
+        <h2 id="preview-title">预览</h2>
+        <button id="btn-preview-close" class="btn btn-ghost" type="button">关闭</button>
+      </div>
+      <div id="preview-body" class="preview-body"></div>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

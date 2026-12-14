@@ -1,0 +1,6 @@
+# 运行时数据（config.json、playlists.json、covers/）
+data/
+# 本地环境与日志
+.env
+*.log
+node_modules/

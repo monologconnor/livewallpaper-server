@@ -1,0 +1,5 @@
+# 这些文件在 Windows 上 checkout 后也会被 Linux/WSL/Docker 直接使用，强制 LF
+scripts/*.sh text eol=lf
+Dockerfile text eol=lf
+docker-compose.yml text eol=lf
+.dockerignore text eol=lf

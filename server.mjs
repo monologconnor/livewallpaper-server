@@ -1,0 +1,467 @@
+#!/usr/bin/env node
+// LiveWallpaper NAS 服务端入口：HTTP 服务 + 路由 + 静态文件 + `/files` 文件流。
+//
+// 零外部依赖，只用 node:* 内置模块；Node.js v22+ 均可运行。
+// 环境变量：
+//   PORT       监听端口，默认 8686
+//   HOST       监听地址，默认 0.0.0.0
+//   DATA_DIR   数据目录，默认 ./data（放 config.json 与 playlists.json）
+//   AUTH_TOKEN 可选访问令牌；设置后 /api 与 /files 需要 `Authorization: Bearer <token>`
+//
+// 启动流程：加载/初始化存储 → 全量扫描一次（让 /api/health 的数量立刻准确）→ 监听端口。
+
+import http from 'node:http';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { fileURLToPath } from 'node:url';
+
+import { Store } from './lib/store.mjs';
+import { Api, VERSION } from './lib/api.mjs';
+import { HttpError, forbidden, notFound, unauthorized } from './lib/errors.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.PORT || 8686);
+const HOST = process.env.HOST || '0.0.0.0';
+const AUTH_TOKEN = String(process.env.AUTH_TOKEN || '').trim();
+const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
+const PUBLIC_DIR = path.join(__dirname, 'public');
+
+/** 请求体上限：1MB */
+const MAX_BODY_BYTES = 1024 * 1024;
+/** 防御性硬上限：超过这个体积直接断开连接（正常客户端不会走到这里） */
+const HARD_BODY_BYTES = 32 * 1024 * 1024;
+
+/** 扩展名 → Content-Type */
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.jfif': 'image/jpeg',
+  '.bmp': 'image/bmp',
+  '.avif': 'image/avif',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
+  '.mov': 'video/quicktime',
+  '.avi': 'video/x-msvideo',
+  '.flv': 'video/x-flv',
+  '.blv': 'video/x-flv',
+};
+
+/** WebUI 只允许这几个静态文件，白名单外一律 404（顺带避免静态目录穿越） */
+const STATIC_WHITELIST = new Map([
+  ['/', 'index.html'],
+  ['/index.html', 'index.html'],
+  ['/app.js', 'app.js'],
+  ['/style.css', 'style.css'],
+]);
+
+function mimeFor(filePath) {
+  return MIME_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
+}
+
+/** 统一 JSON 响应，顺带禁用缓存（配置与播放列表都是实时数据） */
+function sendJson(res, status, payload, extraHeaders = {}) {
+  const body = Buffer.from(`${JSON.stringify(payload)}\n`, 'utf8');
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': body.length,
+    'Cache-Control': 'no-store',
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+/** 一行访问日志：时间 方法 路径 状态码 耗时 */
+function logRequest(req, status, startedAt) {
+  console.log(`${new Date().toISOString()} ${req.method} ${req.url} ${status} ${Date.now() - startedAt}ms`);
+}
+
+/** URL 段解码；非法编码返回 400 */
+function decodeSegment(segment) {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    throw new HttpError(400, 'invalid_path', '路径包含非法的百分号编码');
+  }
+}
+
+/** 鉴权：未配置 AUTH_TOKEN 时完全跳过；/files 额外允许 ?token= 以便 <img> 预览 */
+function checkAuth(req, url, { allowQueryToken }) {
+  if (!AUTH_TOKEN) return;
+  const header = String(req.headers.authorization || '');
+  const prefix = 'bearer ';
+  let token = '';
+  if (header.toLowerCase().startsWith(prefix)) token = header.slice(prefix.length).trim();
+  if (!token && allowQueryToken) token = String(url.searchParams.get('token') || '').trim();
+  if (token !== AUTH_TOKEN) throw unauthorized();
+}
+
+/**
+ * 读取并解析 JSON 请求体。
+ * 先看 Content-Length 早退；超限时把剩余数据丢弃、等流结束再回 413，避免响应还没写出去就断开连接。
+ */
+function readJsonBody(req) {
+  if (!['POST', 'PUT', 'PATCH'].includes(req.method)) return Promise.resolve(undefined);
+
+  const declared = Number(req.headers['content-length'] || 0);
+  if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+    const err = new HttpError(413, 'payload_too_large', `请求体超过上限 ${MAX_BODY_BYTES} 字节`);
+    err.closeConnection = true;
+    return Promise.reject(err);
+  }
+
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let tooLarge = false;
+
+    req.on('data', (chunk) => {
+      if (tooLarge) return; // 已判定超限，继续读取但丢弃，等 end 事件再回错误
+      size += chunk.length;
+      if (size > HARD_BODY_BYTES) {
+        tooLarge = true;
+        chunks.length = 0;
+        req.destroy();
+        return;
+      }
+      if (size > MAX_BODY_BYTES) {
+        tooLarge = true;
+        chunks.length = 0;
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      if (tooLarge) {
+        const err = new HttpError(413, 'payload_too_large', `请求体超过上限 ${MAX_BODY_BYTES} 字节`);
+        err.closeConnection = true;
+        reject(err);
+        return;
+      }
+      const text = Buffer.concat(chunks).toString('utf8').trim();
+      if (!text) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(text));
+      } catch {
+        reject(new HttpError(400, 'invalid_json', '请求体不是合法 JSON'));
+      }
+    });
+
+    req.on('error', (err) => {
+      reject(new HttpError(400, 'invalid_body', `读取请求体失败：${err.message}`));
+    });
+    req.on('aborted', () => {
+      reject(new HttpError(400, 'request_aborted', '客户端中断了请求'));
+    });
+  });
+}
+
+/** 单段 Range 解析；返回 null 表示忽略 Range，`{unsatisfiable:true}` 表示 416 */
+function parseRange(header, size) {
+  const match = /^bytes=(\d*)-(\d*)$/.exec(String(header).trim());
+  if (!match) return null;
+  const startRaw = match[1];
+  const endRaw = match[2];
+  if (!startRaw && !endRaw) return null;
+
+  let start;
+  let end;
+  if (!startRaw) {
+    // `bytes=-N`：最后 N 字节
+    const suffix = Number(endRaw);
+    if (!Number.isFinite(suffix) || suffix <= 0) return { unsatisfiable: true };
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number(startRaw);
+    end = endRaw === '' ? size - 1 : Number(endRaw);
+  }
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+  if (start >= size || start > end) return { unsatisfiable: true };
+  return { start, end: Math.min(end, size - 1) };
+}
+
+/** 处理 `/files/:rootId/*`：防目录穿越 + 支持 Range（视频预览拖动进度条） */
+async function serveFile(req, res, rawPathname) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    throw new HttpError(405, 'method_not_allowed', '只支持 GET/HEAD');
+  }
+  if (!rawPathname.startsWith('/files/')) throw notFound('not_found', '缺少文件路径');
+
+  const raw = rawPathname.slice('/files/'.length);
+  const slash = raw.indexOf('/');
+  if (slash <= 0) throw notFound('not_found', '文件路径格式应为 /files/<rootId>/<relPath>');
+
+  const rootId = decodeSegment(raw.slice(0, slash));
+  const restRaw = raw.slice(slash + 1);
+  if (!restRaw) throw notFound('not_found', '缺少文件路径');
+
+  // 逐段解码后立刻拒绝 `..`、编码过的分隔符与空段；resolve 后还会再校验一次，双重保险
+  const segments = restRaw.split('/').map(decodeSegment);
+  for (const segment of segments) {
+    if (!segment || segment === '.' || segment === '..' || segment.includes('/') || segment.includes('\\') || segment.includes('\0')) {
+      throw forbidden('forbidden', '非法的文件路径');
+    }
+  }
+
+  const root = store.config.roots.find((item) => item.id === rootId);
+  if (!root) throw notFound('root_not_found', `未知 root：${rootId}`);
+
+  const base = path.resolve(root.path);
+  const target = path.resolve(base, ...segments);
+  if (target !== base && !target.startsWith(base + path.sep)) {
+    throw forbidden('forbidden', '路径越界');
+  }
+
+  // realpath 再校验一次：防止 root 内部有符号链接把访问带出根目录
+  let realBase;
+  try {
+    realBase = await fsp.realpath(base);
+  } catch {
+    throw notFound('root_not_found', `root 目录不存在：${root.path}`);
+  }
+  let realTarget;
+  try {
+    realTarget = await fsp.realpath(target);
+  } catch (err) {
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') throw notFound('file_not_found', '文件不存在');
+    throw forbidden('forbidden', '无法解析文件真实路径');
+  }
+  if (realTarget !== realBase && !realTarget.startsWith(realBase + path.sep)) {
+    throw forbidden('forbidden', '路径越界（符号链接）');
+  }
+
+  const stat = await fsp.stat(realTarget);
+  if (!stat.isFile()) throw notFound('file_not_found', '目标不是普通文件');
+
+  const headers = {
+    'Content-Type': mimeFor(realTarget),
+    'Accept-Ranges': 'bytes',
+    'Last-Modified': stat.mtime.toUTCString(),
+    'Cache-Control': 'private, max-age=60',
+  };
+
+  const range = req.headers.range ? parseRange(req.headers.range, stat.size) : null;
+  if (range && range.unsatisfiable) {
+    res.writeHead(416, { ...headers, 'Content-Range': `bytes */${stat.size}` });
+    res.end();
+    return;
+  }
+
+  if (range) {
+    res.writeHead(206, {
+      ...headers,
+      'Content-Range': `bytes ${range.start}-${range.end}/${stat.size}`,
+      'Content-Length': range.end - range.start + 1,
+    });
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    await pipeline(fs.createReadStream(realTarget, { start: range.start, end: range.end }), res);
+    return;
+  }
+
+  res.writeHead(200, { ...headers, 'Content-Length': stat.size });
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  await pipeline(fs.createReadStream(realTarget), res);
+}
+
+/** 封面 id 必须是 16 位小写十六进制；用它同时完成防目录穿越 */
+const COVER_ID_RE = /^[0-9a-f]{16}$/;
+
+/**
+ * 处理 `GET /covers/:id`：返回视频封面 JPEG。
+ * id 只允许 16 位 hex，拼出来的路径不可能越出 DATA_DIR/covers。
+ */
+async function serveCover(req, res, pathname) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    throw new HttpError(405, 'method_not_allowed', '只支持 GET/HEAD');
+  }
+  const id = pathname.slice('/covers/'.length);
+  if (!COVER_ID_RE.test(id)) throw notFound('cover_not_found', '封面 id 必须是 16 位十六进制');
+
+  const file = path.join(api.coversDir, `${id}.jpg`);
+  let stat;
+  try {
+    stat = await fsp.stat(file);
+  } catch (err) {
+    if (err.code === 'ENOENT' || err.code === 'ENOTDIR') throw notFound('cover_not_found', '封面尚未生成');
+    throw err;
+  }
+  if (!stat.isFile()) throw notFound('cover_not_found', '封面尚未生成');
+
+  res.writeHead(200, {
+    'Content-Type': 'image/jpeg',
+    'Content-Length': stat.size,
+    'Last-Modified': stat.mtime.toUTCString(),
+    'Cache-Control': 'public, max-age=86400',
+  });
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  await pipeline(fs.createReadStream(file), res);
+}
+
+/** 处理 `/` 与 WebUI 静态资源（白名单，其余 404 JSON） */
+async function serveStatic(req, res, pathname) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    throw new HttpError(405, 'method_not_allowed', '只支持 GET/HEAD');
+  }
+  const file = STATIC_WHITELIST.get(pathname);
+  if (!file) throw notFound('not_found', `未知路径：${pathname}`);
+
+  const fullPath = path.join(PUBLIC_DIR, file);
+  let body;
+  try {
+    body = await fsp.readFile(fullPath);
+  } catch (err) {
+    if (err.code === 'ENOENT') throw new HttpError(500, 'public_missing', `WebUI 文件缺失：${file}`);
+    throw err;
+  }
+  res.writeHead(200, {
+    'Content-Type': mimeFor(fullPath),
+    'Content-Length': body.length,
+    'Cache-Control': 'no-cache',
+  });
+  res.end(req.method === 'HEAD' ? undefined : body);
+}
+
+// ---------------------------------------------------------------- 启动
+
+const store = new Store({ dataDir: DATA_DIR });
+await store.init();
+
+const api = new Api({ store });
+// 封面队列依赖 DATA_DIR 可写；初始化失败只降级（不生成封面），不影响主服务
+try {
+  await api.init();
+} catch (err) {
+  console.warn(`[livewallpaper-server] 封面目录初始化失败，本次不生成视频封面：${err.message}`);
+}
+
+console.log(`[livewallpaper-server] v${VERSION} 数据目录=${DATA_DIR}`);
+console.log(`[livewallpaper-server] roots=${store.config.roots.map((root) => `${root.id}:${root.path}`).join(', ') || '（未配置）'}`);
+
+// 启动先扫一次：让 /api/health 的 wallpaperCount 立刻准确，也让首个页面请求有数据
+try {
+  const result = await api.rescan();
+  console.log(
+    `[livewallpaper-server] 启动扫描完成：${result.scanned} 个壁纸，耗时 ${result.durationMs}ms${result.truncated ? '（达到上限已截断）' : ''}`,
+  );
+} catch (err) {
+  console.warn(`[livewallpaper-server] 启动扫描失败（服务继续启动）：${err.message}`);
+}
+
+const server = http.createServer(async (req, res) => {
+  const startedAt = Date.now();
+  let status = 500;
+  try {
+    const url = new URL(req.url || '/', 'http://localhost');
+    const pathname = url.pathname;
+    const isApi = pathname === '/api' || pathname.startsWith('/api/');
+    const isFiles = pathname === '/files' || pathname.startsWith('/files/');
+    const isCovers = pathname === '/covers' || pathname.startsWith('/covers/');
+
+    if (isApi) {
+      checkAuth(req, url, { allowQueryToken: false });
+      const apiPath = decodeSegment(pathname.slice('/api'.length));
+      const body = await readJsonBody(req);
+      const result = await api.handle(req.method, apiPath, url.searchParams, body);
+      status = result.status;
+      sendJson(res, result.status, result.payload);
+      return;
+    }
+
+    if (isFiles) {
+      checkAuth(req, url, { allowQueryToken: true });
+      await serveFile(req, res, pathname);
+      status = res.statusCode;
+      return;
+    }
+
+    // 封面和 /files 一样：无 AUTH_TOKEN 时不鉴权，启用时同样校验（<img> 只能走 query token）
+    if (isCovers) {
+      checkAuth(req, url, { allowQueryToken: true });
+      await serveCover(req, res, pathname);
+      status = res.statusCode;
+      return;
+    }
+
+    // WebUI 与静态资源不鉴权（页面本身不含数据，数据请求会带 token）
+    await serveStatic(req, res, pathname);
+    status = res.statusCode;
+  } catch (err) {
+    const isKnown = err instanceof HttpError;
+    status = isKnown ? err.status : 500;
+    if (!isKnown || status >= 500) {
+      console.error(`[livewallpaper-server] 处理请求失败 ${req.method} ${req.url}：`, err);
+    }
+    if (res.headersSent) {
+      // 已经在往外吐文件了，没法再写 JSON 响应，直接断开
+      res.destroy();
+      return;
+    }
+    const headers = {};
+    if (isKnown && err.closeConnection) headers.Connection = 'close';
+    if (status === 401) headers['WWW-Authenticate'] = 'Bearer';
+    sendJson(res, status, {
+      error: {
+        code: isKnown ? err.code : 'internal_error',
+        message: isKnown ? err.message : '服务器内部错误',
+      },
+    }, headers);
+  } finally {
+    logRequest(req, status, startedAt);
+  }
+});
+
+server.on('clientError', (err, socket) => {
+  // 非法 HTTP 请求（畸形请求行等）：回 400 后断开，避免默认行为把错误打到 stderr 吓人
+  if (socket.writable) {
+    const body = JSON.stringify({ error: { code: 'bad_request', message: `无法解析的 HTTP 请求：${err.code || err.message}` } });
+    socket.end(`HTTP/1.1 400 Bad Request\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`[livewallpaper-server] 监听 http://${HOST}:${PORT}`);
+  if (AUTH_TOKEN) {
+    console.log('[livewallpaper-server] 已启用 AUTH_TOKEN 鉴权（/api 与 /files 需要 Bearer token）');
+  } else {
+    console.log('[livewallpaper-server] 未配置 AUTH_TOKEN：局域网内可用；暴露到公网前务必设置 AUTH_TOKEN');
+  }
+});
+
+/** 优雅退出：停止接收新连接，2 秒兜底强制退出 */
+function shutdown(signal) {
+  console.log(`[livewallpaper-server] 收到 ${signal}，正在停止…`);
+  server.close(() => {
+    console.log('[livewallpaper-server] 已停止');
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 2000).unref();
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('unhandledRejection', (reason) => {
+  console.error('[livewallpaper-server] 未处理的 Promise 拒绝：', reason);
+});

@@ -1,0 +1,919 @@
+'use strict';
+
+// LiveWallpaper NAS WebUI：原生 JS，无构建链、无外部依赖。
+// 所有数据操作都走 /api/*，成功后只刷新对应区域，不整页刷新。
+
+// ---------------------------------------------------------------- 状态
+
+const state = {
+  token: localStorage.getItem('nas-token') || '',
+  config: null,
+  health: null,
+  query: { q: '', type: '', root: '', page: 1, size: 60 },
+  wallpapers: { total: 0, page: 1, size: 60, items: [] },
+  playlists: [],
+  selected: new Set(),
+  activePlaylistId: null,
+  /** 从播放列表点“从壁纸添加”时记住目标，选完直接加入 */
+  addTargetId: null,
+  view: 'wallpapers',
+  askTokenBusy: false,
+};
+
+const TYPE_LABEL = { Img: '图片', Video: '视频', AnimatedImg: '动图' };
+
+const $ = (id) => document.getElementById(id);
+
+// ---------------------------------------------------------------- 小工具
+
+/** 创建元素：el('div', {class:'x', text:'y'}, [子元素]) */
+function el(tag, props = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props)) {
+    if (value === undefined || value === null) continue;
+    if (key === 'text') node.textContent = value;
+    else if (key === 'className') node.className = value;
+    else if (key === 'dataset') Object.assign(node.dataset, value);
+    else if (key.startsWith('on') && typeof value === 'function') {
+      // onclick / onchange 等直接挂监听，避免被 setAttribute 变成字符串
+      node.addEventListener(key.slice(2).toLowerCase(), value);
+    } else node.setAttribute(key, String(value));
+  }
+  for (const child of [].concat(children)) {
+    if (child === null || child === undefined) continue;
+    node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+  }
+  return node;
+}
+
+function formatSize(bytes) {
+  const num = Number(bytes) || 0;
+  if (num < 1024) return `${num} B`;
+  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+  if (num < 1024 * 1024 * 1024) return `${(num / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(num / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatTime(iso) {
+  if (!iso) return '—';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '—';
+  return date.toLocaleString('zh-CN', { hour12: false });
+}
+
+function extOf(name) {
+  const dot = String(name).lastIndexOf('.');
+  return dot === -1 ? '' : name.slice(dot + 1).toUpperCase();
+}
+
+let toastTimer = 0;
+function toast(message, kind = '') {
+  const box = $('toast');
+  box.textContent = message;
+  box.className = `toast ${kind}`.trim();
+  box.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    box.hidden = true;
+  }, 3600);
+}
+
+let hintTimer = 0;
+function showHint(message, autoHideMs = 7000) {
+  const box = $('scan-hint');
+  box.textContent = message;
+  box.hidden = false;
+  clearTimeout(hintTimer);
+  if (autoHideMs > 0) {
+    hintTimer = setTimeout(() => {
+      box.hidden = true;
+    }, autoHideMs);
+  }
+}
+
+function hideHint() {
+  clearTimeout(hintTimer);
+  $('scan-hint').hidden = true;
+}
+
+/** 统一报错：页面 toast + 控制台留一份 */
+function reportError(err) {
+  console.error(err);
+  toast(err && err.message ? err.message : String(err), 'error');
+}
+
+// ---------------------------------------------------------------- API 客户端
+
+/** 文件 URL：逐段编码 relPath；启用 token 时用 query 参数（<img> 无法带 header） */
+function fileUrl(wallpaper) {
+  const segments = String(wallpaper.relPath || '').split('/').map(encodeURIComponent);
+  let url = `/files/${encodeURIComponent(wallpaper.rootId)}/${segments.join('/')}`;
+  if (state.token) url += `?token=${encodeURIComponent(state.token)}`;
+  return url;
+}
+
+/** 视频封面 URL（服务端 /covers/:id）；没有封面返回空串，启用 token 时同样走 query 参数 */
+function coverUrl(wallpaper) {
+  const url = wallpaper.cover && wallpaper.cover.url ? String(wallpaper.cover.url) : '';
+  if (!url) return '';
+  if (state.token) return `${url}${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(state.token)}`;
+  return url;
+}
+
+/** 401 时弹一次令牌输入框，输入后自动重试原请求 */
+async function apiFetch(path, { method = 'GET', body } = {}) {
+  const headers = {};
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  if (state.token) headers.authorization = `Bearer ${state.token}`;
+
+  const res = await fetch(path, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+
+  const text = await res.text();
+  let payload = null;
+  if (text) {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      payload = null;
+    }
+  }
+
+  if (res.status === 401 && !state.askTokenBusy) {
+    state.askTokenBusy = true;
+    let token = null;
+    try {
+      token = await askText('需要访问令牌', '服务端启用了 AUTH_TOKEN，请输入 Bearer token：', state.token);
+    } finally {
+      state.askTokenBusy = false;
+    }
+    if (token) {
+      state.token = token;
+      localStorage.setItem('nas-token', token);
+      return apiFetch(path, { method, body });
+    }
+  }
+
+  if (!res.ok) {
+    const err = new Error(payload && payload.error ? payload.error.message : `请求失败：HTTP ${res.status}`);
+    err.status = res.status;
+    err.code = payload && payload.error ? payload.error.code : '';
+    throw err;
+  }
+  return payload;
+}
+
+/** 文本输入对话框，确定返回输入值，取消/Esc 返回 null */
+function askText(title, label, defaultValue = '') {
+  return new Promise((resolve) => {
+    const dialog = $('dlg-text');
+    const form = $('form-text');
+    const input = $('text-input');
+    $('text-title').textContent = title;
+    $('text-label').textContent = label;
+    $('text-error').hidden = true;
+    input.value = defaultValue;
+
+    // 一次问答结束后摘掉监听，避免下次调用时旧闭包还挂着
+    const cleanup = () => {
+      form.removeEventListener('submit', onSubmit);
+      dialog.removeEventListener('close', onClose);
+    };
+    function onClose() {
+      cleanup();
+      resolve(null);
+    }
+    function onSubmit(event) {
+      event.preventDefault();
+      const value = input.value.trim();
+      const action = event.submitter ? event.submitter.value : 'ok';
+      if (action === 'ok' && !value) {
+        $('text-error').textContent = '不能为空';
+        $('text-error').hidden = false;
+        return;
+      }
+      cleanup();
+      dialog.close();
+      resolve(action === 'ok' ? value : null);
+    }
+
+    form.addEventListener('submit', onSubmit);
+    dialog.addEventListener('close', onClose);
+    dialog.showModal();
+    input.focus();
+    input.select();
+  });
+}
+
+// ---------------------------------------------------------------- 加载与状态同步
+
+async function loadConfig() {
+  state.config = await apiFetch('/api/config');
+  $('server-name').textContent = state.config.server.name || 'LiveWallpaper NAS';
+  renderRootFilter();
+}
+
+async function loadHealth() {
+  state.health = await apiFetch('/api/health');
+  const parts = [
+    `v${state.health.version}`,
+    `${state.health.wallpaperCount} 张壁纸`,
+    `${state.health.playlistCount} 个播放列表`,
+    `${state.health.roots.length} 个壁纸库`,
+  ];
+  $('server-stat').textContent = parts.join(' · ');
+}
+
+function renderRootFilter() {
+  const select = $('root-filter');
+  const previous = state.query.root;
+  select.textContent = '';
+  select.appendChild(el('option', { value: '', text: '全部壁纸库' }));
+  for (const root of (state.config && state.config.roots) || []) {
+    select.appendChild(el('option', { value: root.id, text: `${root.label}（${root.id}）` }));
+  }
+  select.value = previous;
+  if (select.value !== previous) {
+    select.value = '';
+    state.query.root = '';
+  }
+}
+
+async function loadWallpapers() {
+  const params = new URLSearchParams();
+  if (state.query.q) params.set('q', state.query.q);
+  if (state.query.type) params.set('type', state.query.type);
+  if (state.query.root) params.set('root', state.query.root);
+  params.set('page', String(state.query.page));
+  params.set('size', String(state.query.size));
+
+  const data = await apiFetch(`/api/wallpapers?${params.toString()}`);
+  state.wallpapers = data;
+  state.query.page = data.page;
+  renderGrid();
+}
+
+/** 播放列表元数据刷新；reloadDetail=false 时不动当前详情 */
+async function loadPlaylists({ reloadDetail = true } = {}) {
+  state.playlists = await apiFetch('/api/playlists');
+  $('playlist-count').textContent = String(state.playlists.length);
+  renderPlaylistList();
+  renderAddTargets();
+
+  if (state.activePlaylistId) {
+    const stillExists = state.playlists.some((item) => item.id === state.activePlaylistId);
+    if (!stillExists) {
+      state.activePlaylistId = null;
+      state.addTargetId = null;
+      renderPlaylistDetailEmpty();
+    } else if (reloadDetail) {
+      await loadPlaylistDetail(state.activePlaylistId);
+    }
+  } else {
+    renderPlaylistDetailEmpty();
+  }
+}
+
+async function loadPlaylistDetail(id) {
+  const [playlist, expanded] = await Promise.all([
+    apiFetch(`/api/playlists/${encodeURIComponent(id)}`),
+    apiFetch(`/api/playlists/${encodeURIComponent(id)}?expand=items`),
+  ]);
+  renderPlaylistDetail(playlist, expanded);
+}
+
+// ---------------------------------------------------------------- 壁纸网格
+
+function renderGrid() {
+  const grid = $('grid');
+  grid.textContent = '';
+  const fragment = document.createDocumentFragment();
+  for (const wallpaper of state.wallpapers.items) fragment.appendChild(renderCard(wallpaper));
+  grid.appendChild(fragment);
+
+  $('grid-empty').hidden = state.wallpapers.items.length > 0;
+
+  const totalPages = Math.max(1, Math.ceil(state.wallpapers.total / state.wallpapers.size));
+  $('page-info').textContent = `第 ${state.wallpapers.page} / ${totalPages} 页 · 共 ${state.wallpapers.total} 张`;
+  $('btn-prev').disabled = state.wallpapers.page <= 1;
+  $('btn-next').disabled = state.wallpapers.page >= totalPages;
+
+  renderSelectionBar();
+}
+
+/**
+ * 「底层模糊 + 上层原图」两层缩略图（移植客户端效果）：
+ *   .thumb-bg   同图放大 12% + blur(14px) 铺满整格，负责填满留白；
+ *   .thumb-mask 半透明黑遮罩，压低模糊层亮度让主体更突出；
+ *   .thumb-fg   同图 object-fit: contain 居中完整显示，不裁切。
+ * 图片与视频封面共用。
+ */
+function appendFillThumb(thumb, { src, alt }) {
+  if (!src) return;
+  const bg = el('img', {
+    className: 'thumb-bg',
+    src,
+    alt: '',
+    'aria-hidden': 'true',
+    loading: 'lazy',
+    decoding: 'async',
+  });
+  const mask = el('div', { className: 'thumb-mask', 'aria-hidden': 'true' });
+  const fg = el('img', { className: 'thumb-fg', src, alt, loading: 'lazy', decoding: 'async' });
+
+  // 前景图加载失败就整体退化成占位，避免只亮着模糊底图
+  fg.addEventListener(
+    'error',
+    () => {
+      for (const node of [bg, mask, fg]) node.remove();
+      thumb.appendChild(el('div', { className: 'thumb-video', text: '预览加载失败' }));
+    },
+    { once: true },
+  );
+
+  thumb.append(bg, mask, fg);
+}
+
+function renderCard(wallpaper) {
+  const selected = state.selected.has(wallpaper.id);
+  const card = el('figure', {
+    class: `card${selected ? ' selected' : ''}`,
+    tabindex: '0',
+    role: 'button',
+    'aria-label': `${wallpaper.name}，${TYPE_LABEL[wallpaper.type] || wallpaper.type}，${formatSize(wallpaper.size)}`,
+    dataset: { id: wallpaper.id },
+  });
+
+  const thumb = el('div', { className: 'thumb' });
+  const cover = coverUrl(wallpaper);
+  if (wallpaper.type === 'Video' && !cover) {
+    // 封面还没生成好（后台队列在跑）时保持播放占位
+    thumb.appendChild(el('div', { className: 'thumb-video' }, [el('div', { className: 'play', text: '▶' })]));
+  } else {
+    appendFillThumb(thumb, { src: cover || fileUrl(wallpaper), alt: wallpaper.name });
+  }
+
+  const badgeClass =
+    wallpaper.type === 'Video' ? 'badge badge-video' : wallpaper.type === 'AnimatedImg' ? 'badge badge-anim' : 'badge';
+  thumb.appendChild(el('span', { className: badgeClass, text: `${TYPE_LABEL[wallpaper.type] || '未知'} · ${extOf(wallpaper.name)}` }));
+
+  const checkbox = el('input', {
+    type: 'checkbox',
+    className: 'check',
+    title: '选择这张壁纸',
+    'aria-label': `选择 ${wallpaper.name}`,
+  });
+  checkbox.checked = selected;
+  checkbox.addEventListener('click', (event) => {
+    event.stopPropagation();
+    toggleSelect(wallpaper.id, checkbox.checked);
+  });
+  thumb.appendChild(checkbox);
+
+  const meta = el('figcaption', { className: 'card-meta' }, [
+    el('span', { className: 'card-name', title: wallpaper.name, text: wallpaper.name }),
+    el('span', { className: 'card-sub', title: wallpaper.relPath, text: `${formatSize(wallpaper.size)} · ${wallpaper.relPath}` }),
+  ]);
+
+  card.append(thumb, meta);
+  card.addEventListener('click', () => openPreview(wallpaper));
+  card.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      openPreview(wallpaper);
+    }
+  });
+  return card;
+}
+
+function openPreview(wallpaper) {
+  const body = $('preview-body');
+  body.textContent = '';
+  $('preview-title').textContent = `${wallpaper.name} · ${formatSize(wallpaper.size)}`;
+  if (wallpaper.type === 'Video') {
+    const video = el('video', { controls: 'controls', autoplay: 'autoplay', src: fileUrl(wallpaper) });
+    body.appendChild(video);
+  } else {
+    body.appendChild(el('img', { src: fileUrl(wallpaper), alt: wallpaper.name }));
+  }
+  $('dlg-preview').showModal();
+}
+
+// ---------------------------------------------------------------- 多选
+
+function toggleSelect(id, selected) {
+  if (selected) state.selected.add(id);
+  else state.selected.delete(id);
+  const card = $('grid').querySelector(`[data-id="${id}"]`);
+  if (card) {
+    card.classList.toggle('selected', selected);
+    const box = card.querySelector('input.check');
+    if (box) box.checked = selected;
+  }
+  renderSelectionBar();
+}
+
+function clearSelection() {
+  state.selected.clear();
+  for (const card of $('grid').querySelectorAll('.card.selected')) {
+    card.classList.remove('selected');
+    const box = card.querySelector('input.check');
+    if (box) box.checked = false;
+  }
+  renderSelectionBar();
+}
+
+function renderSelectionBar() {
+  const bar = $('selection-bar');
+  const count = state.selected.size;
+  $('selected-count').textContent = String(count);
+  bar.hidden = count === 0;
+  if (count > 0) renderAddTargets();
+}
+
+function renderAddTargets() {
+  const select = $('add-target');
+  const preferred = state.addTargetId || state.activePlaylistId || select.value;
+  select.textContent = '';
+  if (state.playlists.length === 0) {
+    select.appendChild(el('option', { value: '', text: '（还没有播放列表）' }));
+    return;
+  }
+  for (const playlist of state.playlists) {
+    select.appendChild(el('option', { value: playlist.id, text: `${playlist.name}（${playlist.items.length}）` }));
+  }
+  const values = state.playlists.map((item) => item.id);
+  select.value = values.includes(preferred) ? preferred : values[0];
+}
+
+/** 把当前选中的壁纸加入指定播放列表 */
+async function addSelectedToPlaylist(playlistId) {
+  const ids = [...state.selected];
+  if (ids.length === 0) return;
+  if (!playlistId) {
+    toast('先选一个目标播放列表', 'error');
+    return;
+  }
+  const playlist = await apiFetch(`/api/playlists/${encodeURIComponent(playlistId)}`);
+  const merged = [...playlist.items, ...ids];
+  await apiFetch(`/api/playlists/${encodeURIComponent(playlistId)}/items`, {
+    method: 'PUT',
+    body: { items: merged },
+  });
+  clearSelection();
+  state.activePlaylistId = playlistId;
+  state.addTargetId = null;
+  await loadPlaylists();
+  toast(`已加入「${playlist.name}」`, 'ok');
+}
+
+async function createPlaylistWithItems(name, items) {
+  const playlist = await apiFetch('/api/playlists', { method: 'POST', body: { name, items } });
+  clearSelection();
+  state.activePlaylistId = playlist.id;
+  state.addTargetId = null;
+  await loadPlaylists();
+  return playlist;
+}
+
+// ---------------------------------------------------------------- 播放列表视图
+
+function renderPlaylistList() {
+  const ul = $('playlist-ul');
+  ul.textContent = '';
+  for (const playlist of state.playlists) {
+    const active = playlist.id === state.activePlaylistId;
+    const button = el('button', {
+      type: 'button',
+      class: `pl-item${active ? ' active' : ''}`,
+      'aria-current': active ? 'true' : 'false',
+    }, [
+      el('span', { className: 'pl-name', text: playlist.name }),
+      el('span', { className: 'pl-count', text: `${playlist.items.length} 张` }),
+    ]);
+    button.addEventListener('click', () => {
+      state.activePlaylistId = playlist.id;
+      state.addTargetId = null;
+      renderPlaylistList();
+      loadPlaylistDetail(playlist.id).catch(reportError);
+    });
+    ul.appendChild(el('li', {}, [button]));
+  }
+  $('pl-empty').hidden = state.playlists.length > 0;
+}
+
+function renderPlaylistDetailEmpty() {
+  $('playlist-detail').textContent = '';
+  $('playlist-detail').appendChild(el('p', { className: 'empty', text: '选择左侧的播放列表，或新建一个。' }));
+}
+
+function renderPlaylistDetail(playlist, expanded) {
+  const box = $('playlist-detail');
+  box.textContent = '';
+
+  const wallpaperById = new Map(expanded.items.map((item) => [item.id, item]));
+
+  const head = el('div', { className: 'pl-detail-head' }, [
+    el('div', {}, [
+      el('h2', { text: playlist.name }),
+      el('div', {
+        className: 'meta',
+        text: `创建于 ${formatTime(playlist.createdAt)} · 更新于 ${formatTime(playlist.updatedAt)} · ${playlist.items.length} 个成员`,
+      }),
+    ]),
+    el('div', { className: 'pl-actions' }, [
+      el('button', { type: 'button', class: 'btn', text: '重命名', onclick: () => renamePlaylist(playlist) }),
+      el('button', {
+        type: 'button',
+        class: 'btn',
+        text: '从壁纸添加',
+        onclick: () => startAddMembers(playlist),
+      }),
+      el('button', { type: 'button', class: 'btn btn-danger', text: '删除', onclick: () => deletePlaylist(playlist) }),
+    ]),
+  ]);
+
+  const durationInput = el('input', { type: 'text', value: playlist.settings.duration, maxlength: '8', 'aria-label': '播放时长' });
+  durationInput.addEventListener('change', () => {
+    const value = durationInput.value.trim();
+    if (!/^(?:\d{1,2}:)?\d{1,2}:\d{2}$/.test(value)) {
+      toast('时长格式应为 mm:ss 或 hh:mm:ss', 'error');
+      durationInput.value = playlist.settings.duration;
+      return;
+    }
+    patchSettings(playlist, { duration: value }).catch(reportError);
+  });
+
+  const shuffleInput = el('input', { type: 'checkbox' });
+  shuffleInput.checked = !!playlist.settings.shuffle;
+  shuffleInput.addEventListener('change', () => {
+    patchSettings(playlist, { shuffle: shuffleInput.checked }).catch(reportError);
+  });
+
+  const settingsRow = el('div', { className: 'pl-settings' }, [
+    el('label', {}, ['时长 ', durationInput]),
+    el('label', {}, [shuffleInput, ' 随机播放']),
+  ]);
+
+  const members = el('ul', { className: 'members' });
+  playlist.items.forEach((id, index) => {
+    const wallpaper = wallpaperById.get(id);
+    if (!wallpaper) {
+      members.appendChild(renderMissingMember(playlist, index));
+      return;
+    }
+    const thumb =
+      wallpaper.type === 'Video'
+        ? el('div', { className: 'mini-video', text: extOf(wallpaper.name) || '视频' })
+        : el('img', { className: 'mini', loading: 'lazy', src: fileUrl(wallpaper), alt: '' });
+    const member = el('li', { className: 'member' }, [
+      el('span', { className: 'idx', text: String(index + 1) }),
+      thumb,
+      el('span', { className: 'info' }, [
+        el('span', { className: 'm-name', text: wallpaper.name }),
+        el('span', { className: 'm-path', text: wallpaper.relPath }),
+      ]),
+      el('span', { className: 'm-ops' }, [
+        moveButton(playlist, index, -1, '↑', '上移'),
+        moveButton(playlist, index, 1, '↓', '下移'),
+        el('button', {
+          type: 'button',
+          class: 'btn btn-ghost',
+          text: '移除',
+          onclick: () => removeMember(playlist, index),
+        }),
+      ]),
+    ]);
+    members.appendChild(member);
+  });
+
+  box.append(head, settingsRow);
+  if (playlist.items.length === 0) {
+    box.appendChild(el('p', { className: 'empty', text: '这个播放列表还没有成员。点「从壁纸添加」去网格里勾选。' }));
+  } else {
+    box.appendChild(members);
+  }
+  if (expanded.missingCount) {
+    box.appendChild(
+      el('p', {
+        className: 'missing-tip',
+        text: `有 ${expanded.missingCount} 个成员不在当前壁纸索引里（可能未扫描或文件已删除），已在列表中标记。`,
+      }),
+    );
+  }
+}
+
+function renderMissingMember(playlist, index) {
+  const id = playlist.items[index];
+  return el('li', { className: 'member missing' }, [
+    el('span', { className: 'idx', text: String(index + 1) }),
+    el('div', { className: 'mini-video', text: '缺失' }),
+    el('span', { className: 'info' }, [
+      el('span', { className: 'm-name', text: `未找到壁纸 ${id}` }),
+      el('span', { className: 'm-path', text: '重新扫描后再试' }),
+    ]),
+    el('span', { className: 'm-ops' }, [
+      moveButton(playlist, index, -1, '↑', '上移'),
+      moveButton(playlist, index, 1, '↓', '下移'),
+      el('button', { type: 'button', class: 'btn btn-ghost', text: '移除', onclick: () => removeMember(playlist, index) }),
+    ]),
+  ]);
+}
+
+function moveButton(playlist, index, delta, label, title) {
+  const target = index + delta;
+  const disabled = target < 0 || target >= playlist.items.length;
+  const button = el('button', { type: 'button', class: 'btn btn-ghost', text: label, title, 'aria-label': title });
+  button.disabled = disabled;
+  button.addEventListener('click', () => moveMember(playlist, index, delta));
+  return button;
+}
+
+async function saveItems(playlist, items) {
+  await apiFetch(`/api/playlists/${encodeURIComponent(playlist.id)}/items`, { method: 'PUT', body: { items } });
+  await loadPlaylists();
+}
+
+function moveMember(playlist, index, delta) {
+  const ids = [...playlist.items];
+  const target = index + delta;
+  if (target < 0 || target >= ids.length) return;
+  const [moved] = ids.splice(index, 1);
+  ids.splice(target, 0, moved);
+  saveItems(playlist, ids).catch(reportError);
+}
+
+function removeMember(playlist, index) {
+  const ids = [...playlist.items];
+  ids.splice(index, 1);
+  saveItems(playlist, ids).catch(reportError);
+}
+
+async function patchSettings(playlist, settings) {
+  await apiFetch(`/api/playlists/${encodeURIComponent(playlist.id)}`, { method: 'PATCH', body: { settings } });
+  await loadPlaylists();
+  toast('设置已保存', 'ok');
+}
+
+async function renamePlaylist(playlist) {
+  const name = await askText('重命名播放列表', '新名称：', playlist.name);
+  if (name === null) return;
+  await apiFetch(`/api/playlists/${encodeURIComponent(playlist.id)}`, { method: 'PATCH', body: { name } });
+  await loadPlaylists();
+  toast('已重命名', 'ok');
+}
+
+async function deletePlaylist(playlist) {
+  if (!window.confirm(`确定删除播放列表「${playlist.name}」？只删列表，不删壁纸文件。`)) return;
+  await apiFetch(`/api/playlists/${encodeURIComponent(playlist.id)}`, { method: 'DELETE' });
+  if (state.activePlaylistId === playlist.id) state.activePlaylistId = null;
+  if (state.addTargetId === playlist.id) state.addTargetId = null;
+  await loadPlaylists();
+  toast('已删除', 'ok');
+}
+
+/** 从详情页点“从壁纸添加”：切到网格并预选目标 */
+function startAddMembers(playlist) {
+  state.addTargetId = playlist.id;
+  clearSelection();
+  showView('wallpapers');
+  showHint(`正在为「${playlist.name}」挑选壁纸：在网格里勾选，再点底部的「加入播放列表」。`, 0);
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+// ---------------------------------------------------------------- 视图切换
+
+function showView(view) {
+  state.view = view;
+  $('view-wallpapers').hidden = view !== 'wallpapers';
+  $('view-playlists').hidden = view !== 'playlists';
+  $('btn-playlists').classList.toggle('btn-primary', view === 'playlists');
+  $('btn-playlists').setAttribute('aria-pressed', view === 'playlists' ? 'true' : 'false');
+  if (view === 'wallpapers') hideHint();
+}
+
+// ---------------------------------------------------------------- 设置
+
+function openSettings() {
+  const config = state.config;
+  if (!config) return;
+  $('cfg-name').value = config.server.name;
+  $('cfg-port').value = String(config.server.port);
+  $('cfg-maxfiles').value = String(config.scan.maxFiles);
+  $('settings-error').hidden = true;
+  const editor = $('roots-editor');
+  editor.textContent = '';
+  for (const root of config.roots) editor.appendChild(rootRow(root));
+  $('dlg-settings').showModal();
+}
+
+function rootRow(root = { id: '', label: '', path: '' }) {
+  const row = el('div', { className: 'root-row' }, [
+    el('input', { type: 'text', value: root.id, placeholder: 'id', 'aria-label': 'root id', maxlength: '32' }),
+    el('input', { type: 'text', value: root.label, placeholder: '名称', 'aria-label': 'root 名称', maxlength: '64' }),
+    el('input', { type: 'text', value: root.path, placeholder: '/wallpapers', 'aria-label': 'root 路径' }),
+  ]);
+  const remove = el('button', { type: 'button', class: 'btn btn-ghost', text: '✕', title: '移除这个壁纸库', 'aria-label': '移除壁纸库' });
+  remove.addEventListener('click', () => row.remove());
+  row.appendChild(remove);
+  return row;
+}
+
+async function saveSettings() {
+  const rows = [...$('roots-editor').querySelectorAll('.root-row')];
+  const roots = rows.map((row) => {
+    const inputs = row.querySelectorAll('input');
+    return {
+      id: inputs[0].value.trim(),
+      label: inputs[1].value.trim(),
+      path: inputs[2].value.trim(),
+    };
+  });
+  const payload = {
+    server: {
+      name: $('cfg-name').value.trim(),
+      port: Number($('cfg-port').value),
+    },
+    roots,
+    scan: { maxFiles: Number($('cfg-maxfiles').value) },
+  };
+
+  try {
+    state.config = await apiFetch('/api/config', { method: 'PUT', body: payload });
+  } catch (err) {
+    $('settings-error').textContent = err.message;
+    $('settings-error').hidden = false;
+    return;
+  }
+
+  $('dlg-settings').close();
+  $('server-name').textContent = state.config.server.name;
+  renderRootFilter();
+  await Promise.all([loadWallpapers(), loadPlaylists(), loadHealth()]);
+  toast('设置已保存，并已重新扫描', 'ok');
+}
+
+// ---------------------------------------------------------------- 事件绑定
+
+function bindEvents() {
+  // 搜索：输入防抖 + 回车立即
+  let searchTimer = 0;
+  $('search').addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      state.query.q = $('search').value.trim();
+      state.query.page = 1;
+      loadWallpapers().catch(reportError);
+    }, 320);
+  });
+  $('search').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      clearTimeout(searchTimer);
+      state.query.q = $('search').value.trim();
+      state.query.page = 1;
+      loadWallpapers().catch(reportError);
+    }
+  });
+
+  $('type-filter').addEventListener('change', () => {
+    state.query.type = $('type-filter').value;
+    state.query.page = 1;
+    loadWallpapers().catch(reportError);
+  });
+
+  $('root-filter').addEventListener('change', () => {
+    state.query.root = $('root-filter').value;
+    state.query.page = 1;
+    loadWallpapers().catch(reportError);
+  });
+
+  $('btn-prev').addEventListener('click', () => {
+    if (state.query.page <= 1) return;
+    state.query.page -= 1;
+    loadWallpapers().catch(reportError);
+  });
+
+  $('btn-next').addEventListener('click', () => {
+    state.query.page += 1;
+    loadWallpapers().catch(reportError);
+  });
+
+  $('btn-rescan').addEventListener('click', async () => {
+    const button = $('btn-rescan');
+    button.disabled = true;
+    const original = button.textContent;
+    button.textContent = '扫描中…';
+    try {
+      const result = await apiFetch('/api/scan', { method: 'POST' });
+      await Promise.all([loadWallpapers(), loadPlaylists(), loadHealth()]);
+      toast(
+        `扫描完成：${result.scanned} 张（新增 ${result.added}，移除 ${result.removed}），耗时 ${result.durationMs}ms${
+          result.truncated ? '，已达上限截断' : ''
+        }`,
+        'ok',
+      );
+    } catch (err) {
+      reportError(err);
+    } finally {
+      button.disabled = false;
+      button.textContent = original;
+    }
+  });
+
+  $('btn-settings').addEventListener('click', openSettings);
+  $('btn-add-root').addEventListener('click', () => $('roots-editor').appendChild(rootRow()));
+
+  $('form-settings').addEventListener('submit', (event) => {
+    // 取消按钮交给 dialog 默认关闭行为
+    if (event.submitter && event.submitter.value === 'cancel') return;
+    event.preventDefault();
+    saveSettings().catch(reportError);
+  });
+
+  $('btn-playlists').addEventListener('click', () => {
+    if (state.view === 'playlists') {
+      showView('wallpapers');
+    } else {
+      showView('playlists');
+      loadPlaylists().catch(reportError);
+    }
+  });
+
+  $('server-name').addEventListener('click', () => showView('wallpapers'));
+
+  $('btn-new-playlist').addEventListener('click', async () => {
+    const name = await askText('新建播放列表', '名称：', '');
+    if (name === null) return;
+    try {
+      const playlist = await apiFetch('/api/playlists', { method: 'POST', body: { name } });
+      state.activePlaylistId = playlist.id;
+      showView('playlists');
+      await loadPlaylists();
+      toast('已创建', 'ok');
+    } catch (err) {
+      reportError(err);
+    }
+  });
+
+  $('btn-add-selected').addEventListener('click', () => {
+    addSelectedToPlaylist($('add-target').value).catch(reportError);
+  });
+
+  $('btn-new-from-selected').addEventListener('click', async () => {
+    const name = await askText('新建播放列表并加入', '名称：', '');
+    if (name === null) return;
+    try {
+      await createPlaylistWithItems(name, [...state.selected]);
+      showView('playlists');
+      toast('已创建并加入', 'ok');
+    } catch (err) {
+      reportError(err);
+    }
+  });
+
+  $('btn-clear-selection').addEventListener('click', clearSelection);
+
+  $('add-target').addEventListener('change', () => {
+    state.addTargetId = $('add-target').value || null;
+  });
+
+  $('btn-preview-close').addEventListener('click', () => $('dlg-preview').close());
+  $('dlg-preview').addEventListener('close', () => {
+    $('preview-body').textContent = '';
+  });
+  // 点预览对话框空白处也能关闭（内容区不拦截）
+  $('dlg-preview').addEventListener('click', (event) => {
+    if (event.target === $('dlg-preview')) $('dlg-preview').close();
+  });
+
+  // 「/」快速聚焦搜索框
+  document.addEventListener('keydown', (event) => {
+    if (event.key === '/' && document.activeElement !== $('search')) {
+      const dialogOpen = document.querySelector('dialog[open]');
+      if (!dialogOpen) {
+        event.preventDefault();
+        $('search').focus();
+      }
+    }
+  });
+}
+
+// ---------------------------------------------------------------- 启动
+
+async function init() {
+  bindEvents();
+  try {
+    await loadConfig();
+    await loadHealth();
+    await loadWallpapers();
+    await loadPlaylists();
+  } catch (err) {
+    reportError(err);
+    $('server-stat').textContent = '连接服务端失败';
+  }
+}
+
+init();
