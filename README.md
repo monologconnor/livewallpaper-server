@@ -168,6 +168,16 @@ Base `/api`，响应 `application/json; charset=utf-8`；错误统一 `{"error":
 - 扫描上限由 `scan.maxFiles` 控制（默认 20000），超出时 `truncated=true` 并跳过剩余文件。
 - `/files` 与 `/covers` 都支持 `?token=` 传参（浏览器 `<img>` 无法加 header），外网部署请用 HTTPS 反代。
 
+## 作品（Work）
+
+一个作品 = 一个壁纸项（多页）：
+
+- 目录：`<壁纸库>/.../works/<source>_<id>/`（如 `sanity/works/pixiv_141121439/`），内含 `work.json` + 页面文件 `p<页码>.<ext>`；
+- `work.json`（schema 1）：`id`（`<source>:<id>`）、`source`、`sourceId`、`title`、`author`、`authorId`、`sourceUrl`、`cover`、`pageCount`、`pages[].file`、`missingPages`…
+- API：`/api/wallpapers?type=Work`；`/api/wallpapers/:id` 返回 `pages`；`/api/export` 含 Work；作品目录内的页面不单独列为壁纸；
+- WebUI：作品卡片显示封面 + `×N` 页数角标 + 「作品」徽标，点击打开作品画廊（全部页面缩略图）；
+- 作品可作为播放列表成员（播放列表 items 存 work id，`expand=items` 展开为含 pages 的 Work）。
+
 ## WebUI
 
 - 顶栏：搜索（防抖 + 回车）、类型筛选、壁纸库筛选、重新扫描、设置、播放列表。

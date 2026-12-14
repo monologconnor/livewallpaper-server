@@ -20,7 +20,7 @@ const state = {
   askTokenBusy: false,
 };
 
-const TYPE_LABEL = { Img: '图片', Video: '视频', AnimatedImg: '动图' };
+const TYPE_LABEL = { Img: '图片', Video: '视频', AnimatedImg: '动图', Work: '作品' };
 
 const $ = (id) => document.getElementById(id);
 
@@ -64,6 +64,22 @@ function formatTime(iso) {
 function extOf(name) {
   const dot = String(name).lastIndexOf('.');
   return dot === -1 ? '' : name.slice(dot + 1).toUpperCase();
+}
+
+/** Work 的页数：优先用 pageCount，兜底 pages.length（pageCount 缺失/非法时不崩） */
+function workPageCount(wallpaper) {
+  const pages = Array.isArray(wallpaper.pages) ? wallpaper.pages : [];
+  const counted = Number(wallpaper.pageCount);
+  if (wallpaper.pageCount !== null && wallpaper.pageCount !== undefined && Number.isFinite(counted) && counted >= 0) {
+    return counted;
+  }
+  return pages.length;
+}
+
+/** Work 的展示标题：title 为空时用 name，再空则用 sourceId 兜底 */
+function workTitle(wallpaper) {
+  const fallback = `作品 ${wallpaper.sourceId || ''}`.trim();
+  return wallpaper.title || wallpaper.name || fallback;
 }
 
 let toastTimer = 0;
@@ -339,32 +355,51 @@ function appendFillThumb(thumb, { src, alt }) {
 
 function renderCard(wallpaper) {
   const selected = state.selected.has(wallpaper.id);
+  const isWork = wallpaper.type === 'Work';
+  const pageCount = isWork ? workPageCount(wallpaper) : 0;
+  const displayName = isWork ? workTitle(wallpaper) : wallpaper.name;
+  const ariaLabel = isWork
+    ? `${displayName}，作品，共 ${pageCount} 页${wallpaper.author ? `，作者 ${wallpaper.author}` : ''}`
+    : `${wallpaper.name}，${TYPE_LABEL[wallpaper.type] || wallpaper.type}，${formatSize(wallpaper.size)}`;
   const card = el('figure', {
     class: `card${selected ? ' selected' : ''}`,
     tabindex: '0',
     role: 'button',
-    'aria-label': `${wallpaper.name}，${TYPE_LABEL[wallpaper.type] || wallpaper.type}，${formatSize(wallpaper.size)}`,
+    'aria-label': ariaLabel,
     dataset: { id: wallpaper.id },
   });
 
   const thumb = el('div', { className: 'thumb' });
   const cover = coverUrl(wallpaper);
-  if (wallpaper.type === 'Video' && !cover) {
+  if (isWork) {
+    // 作品封面用 cover.url（/files 原图）；缺失时给占位，不生成缩略图
+    if (cover) appendFillThumb(thumb, { src: cover, alt: displayName });
+    else thumb.appendChild(el('div', { className: 'thumb-video', text: '暂无封面' }));
+  } else if (wallpaper.type === 'Video' && !cover) {
     // 封面还没生成好（后台队列在跑）时保持播放占位
     thumb.appendChild(el('div', { className: 'thumb-video' }, [el('div', { className: 'play', text: '▶' })]));
   } else {
     appendFillThumb(thumb, { src: cover || fileUrl(wallpaper), alt: wallpaper.name });
   }
 
-  const badgeClass =
-    wallpaper.type === 'Video' ? 'badge badge-video' : wallpaper.type === 'AnimatedImg' ? 'badge badge-anim' : 'badge';
-  thumb.appendChild(el('span', { className: badgeClass, text: `${TYPE_LABEL[wallpaper.type] || '未知'} · ${extOf(wallpaper.name)}` }));
+  const badgeClass = isWork
+    ? 'badge badge-work'
+    : wallpaper.type === 'Video'
+      ? 'badge badge-video'
+      : wallpaper.type === 'AnimatedImg'
+        ? 'badge badge-anim'
+        : 'badge';
+  const badgeText = isWork ? TYPE_LABEL.Work : `${TYPE_LABEL[wallpaper.type] || '未知'} · ${extOf(wallpaper.name)}`;
+  thumb.appendChild(el('span', { className: badgeClass, text: badgeText }));
+  if (isWork) {
+    thumb.appendChild(el('span', { className: 'count-badge', title: `共 ${pageCount} 页`, text: `×${pageCount}` }));
+  }
 
   const checkbox = el('input', {
     type: 'checkbox',
     className: 'check',
-    title: '选择这张壁纸',
-    'aria-label': `选择 ${wallpaper.name}`,
+    title: isWork ? '选择这个作品' : '选择这张壁纸',
+    'aria-label': `选择 ${displayName}`,
   });
   checkbox.checked = selected;
   checkbox.addEventListener('click', (event) => {
@@ -373,26 +408,83 @@ function renderCard(wallpaper) {
   });
   thumb.appendChild(checkbox);
 
+  // 作品信息区：标题 + 作者（没有作者时用来源/页数）；普通壁纸维持大小 + 路径
+  const subText = isWork
+    ? [wallpaper.author || '', `${pageCount} 页`, wallpaper.source || ''].filter(Boolean).join(' · ') || wallpaper.relPath || ''
+    : `${formatSize(wallpaper.size)} · ${wallpaper.relPath || ''}`;
   const meta = el('figcaption', { className: 'card-meta' }, [
-    el('span', { className: 'card-name', title: wallpaper.name, text: wallpaper.name }),
-    el('span', { className: 'card-sub', title: wallpaper.relPath, text: `${formatSize(wallpaper.size)} · ${wallpaper.relPath}` }),
+    el('span', { className: 'card-name', title: displayName, text: displayName }),
+    el('span', {
+      className: 'card-sub',
+      title: isWork ? [wallpaper.author || '', `${pageCount} 页`].filter(Boolean).join(' · ') : wallpaper.relPath || '',
+      text: subText,
+    }),
   ]);
 
   card.append(thumb, meta);
-  card.addEventListener('click', () => openPreview(wallpaper));
+  card.addEventListener('click', () => openItem(wallpaper));
   card.addEventListener('keydown', (event) => {
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault();
-      openPreview(wallpaper);
+      openItem(wallpaper);
     }
   });
   return card;
 }
 
-function openPreview(wallpaper) {
+/** 卡片点击入口：Work 打开画廊，其它类型维持灯箱预览 */
+function openItem(wallpaper) {
+  if (wallpaper.type === 'Work') openWorkGallery(wallpaper);
+  else openPreview(wallpaper);
+}
+
+/** 作品画廊：列出 pages 的懒加载缩略图，点某一页打开大图/视频预览 */
+function openWorkGallery(wallpaper) {
+  const pages = Array.isArray(wallpaper.pages) ? wallpaper.pages : [];
+  const title = workTitle(wallpaper);
+  const pageCount = pages.length || workPageCount(wallpaper);
+  $('work-title').textContent = title;
+  $('work-meta').textContent = `作者：${wallpaper.author || '未知'} · 共 ${pageCount} 页${wallpaper.source ? ` · 来源：${wallpaper.source}` : ''}`;
+
+  const box = $('work-pages');
+  box.textContent = '';
+  if (pages.length === 0) {
+    box.appendChild(el('p', { className: 'empty', text: '这个作品没有可显示的页面。' }));
+  } else {
+    pages.forEach((page, index) => {
+      const relPath = page.relPath || '';
+      const pageType = page.type || 'Img';
+      const src = fileUrl({ rootId: wallpaper.rootId, relPath });
+      const label = `第 ${index + 1} 页 · ${page.name || relPath}`;
+      const button = el('button', {
+        type: 'button',
+        className: 'work-page',
+        title: label,
+        'aria-label': `${title} ${label}`,
+      });
+      if (pageType === 'Video') {
+        button.appendChild(el('video', { src, muted: 'muted', preload: 'metadata', playsinline: 'playsinline', 'aria-hidden': 'true' }));
+        button.appendChild(el('span', { className: 'work-page-play', 'aria-hidden': 'true', text: '▶' }));
+      } else {
+        button.appendChild(el('img', { src, alt: `${title} ${label}`, loading: 'lazy', decoding: 'async' }));
+      }
+      button.appendChild(el('span', { className: 'work-page-index', text: String(index + 1) }));
+      button.addEventListener('click', () => {
+        openPreview(
+          { rootId: wallpaper.rootId, relPath, name: page.name || relPath, type: pageType },
+          `${title} · 第 ${index + 1} / ${pages.length} 页`,
+        );
+      });
+      box.appendChild(button);
+    });
+  }
+  $('dlg-work').showModal();
+}
+
+function openPreview(wallpaper, titleText = '') {
   const body = $('preview-body');
   body.textContent = '';
-  $('preview-title').textContent = `${wallpaper.name} · ${formatSize(wallpaper.size)}`;
+  $('preview-title').textContent = titleText || `${wallpaper.name} · ${formatSize(wallpaper.size)}`;
   if (wallpaper.type === 'Video') {
     const video = el('video', { controls: 'controls', autoplay: 'autoplay', src: fileUrl(wallpaper) });
     body.appendChild(video);
@@ -565,16 +657,33 @@ function renderPlaylistDetail(playlist, expanded) {
       members.appendChild(renderMissingMember(playlist, index));
       return;
     }
-    const thumb =
-      wallpaper.type === 'Video'
-        ? el('div', { className: 'mini-video', text: extOf(wallpaper.name) || '视频' })
-        : el('img', { className: 'mini', loading: 'lazy', src: fileUrl(wallpaper), alt: '' });
+    const isWork = wallpaper.type === 'Work';
+    const pageCount = isWork ? workPageCount(wallpaper) : 0;
+    let thumb;
+    if (isWork) {
+      // Work 没有 relPath/size 也别崩：封面走 cover.url，没有就用占位
+      const cover = coverUrl(wallpaper);
+      thumb = cover
+        ? el('img', { className: 'mini', loading: 'lazy', src: cover, alt: '' })
+        : el('div', { className: 'mini-video', text: '作品' });
+    } else if (wallpaper.type === 'Video') {
+      thumb = el('div', { className: 'mini-video', text: extOf(wallpaper.name) || '视频' });
+    } else {
+      thumb = el('img', { className: 'mini', loading: 'lazy', src: fileUrl(wallpaper), alt: '' });
+    }
+    const memberPath = isWork
+      ? [wallpaper.source || '', wallpaper.author || ''].filter(Boolean).join(' · ') || wallpaper.relPath || '作品'
+      : wallpaper.relPath || '';
+    const memberName = isWork ? workTitle(wallpaper) : wallpaper.name || '';
     const member = el('li', { className: 'member' }, [
       el('span', { className: 'idx', text: String(index + 1) }),
       thumb,
       el('span', { className: 'info' }, [
-        el('span', { className: 'm-name', text: wallpaper.name }),
-        el('span', { className: 'm-path', text: wallpaper.relPath }),
+        el('span', { className: 'm-name-row' }, [
+          el('span', { className: 'm-name', text: memberName }),
+          isWork ? el('span', { className: 'work-count-badge', title: `共 ${pageCount} 页`, text: `×${pageCount}` }) : null,
+        ]),
+        el('span', { className: 'm-path', text: memberPath }),
       ]),
       el('span', { className: 'm-ops' }, [
         moveButton(playlist, index, -1, '↑', '上移'),
@@ -887,6 +996,15 @@ function bindEvents() {
   // 点预览对话框空白处也能关闭（内容区不拦截）
   $('dlg-preview').addEventListener('click', (event) => {
     if (event.target === $('dlg-preview')) $('dlg-preview').close();
+  });
+
+  // 作品画廊：关闭时清空页面缩略图（释放视频节点）
+  $('btn-work-close').addEventListener('click', () => $('dlg-work').close());
+  $('dlg-work').addEventListener('close', () => {
+    $('work-pages').textContent = '';
+  });
+  $('dlg-work').addEventListener('click', (event) => {
+    if (event.target === $('dlg-work')) $('dlg-work').close();
   });
 
   // 「/」快速聚焦搜索框

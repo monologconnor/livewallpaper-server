@@ -21,7 +21,7 @@
     <div class="toolbar">
       <label class="field search-field">
         <span class="sr-only">搜索壁纸</span>
-        <input id="search" type="search" placeholder="搜索文件名或路径…" autocomplete="off" spellcheck="false">
+        <input id="search" type="search" placeholder="搜索标题、作者或路径…" autocomplete="off" spellcheck="false">
       </label>
       <label class="field">
         <span class="sr-only">类型筛选</span>
@@ -30,6 +30,7 @@
           <option value="Img">图片</option>
           <option value="Video">视频</option>
           <option value="AnimatedImg">动图</option>
+          <option value="Work">作品</option>
         </select>
       </label>
       <label class="field">
@@ -135,6 +136,20 @@
         <button id="btn-preview-close" class="btn btn-ghost" type="button">关闭</button>
       </div>
       <div id="preview-body" class="preview-body"></div>
+    </div>
+  </dialog>
+
+  <!-- 作品画廊：多页作品的页面缩略图列表，点击某页进入大图/视频预览 -->
+  <dialog id="dlg-work" class="dialog dialog-work" aria-labelledby="work-title">
+    <div class="dialog-body">
+      <div class="preview-head">
+        <div class="work-head">
+          <h2 id="work-title">作品</h2>
+          <div id="work-meta" class="work-meta"></div>
+        </div>
+        <button id="btn-work-close" class="btn btn-ghost" type="button">关闭</button>
+      </div>
+      <div id="work-pages" class="work-pages"></div>
     </div>
   </dialog>
 
