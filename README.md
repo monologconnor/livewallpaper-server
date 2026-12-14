@@ -27,6 +27,13 @@ livewallpaper-server/
 └── README.md
 ```
 
+## 克隆
+
+```bash
+git clone https://github.com/monologconnor/livewallpaper-server.git
+cd livewallpaper-server
+```
+
 ## 快速开始
 
 要求 Node.js **v22+**（`node --version`），无需安装任何依赖。
