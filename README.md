@@ -168,6 +168,13 @@ Base `/api`，响应 `application/json; charset=utf-8`；错误统一 `{"error":
 - 扫描上限由 `scan.maxFiles` 控制（默认 20000），超出时 `truncated=true` 并跳过剩余文件。
 - `/files` 与 `/covers` 都支持 `?token=` 传参（浏览器 `<img>` 无法加 header），外网部署请用 HTTPS 反代。
 
+## 订阅预埋（R33a）
+
+- `work.json` 可选字段：`state`（`local` / `metadata-only`）、`subscriptionId`、`pages[].remoteUrl/size/mime`；metadata-only 页 `cover` 可缺省。
+- 只读占位 API：`/api/sources`、`/api/subscriptions`、`/api/candidates`、`/api/preferences`；写操作返回 `501 not_implemented`。
+- 空 sources 适配器注册表（`lib/sources/registry.mjs`）；占位存储（`lib/feed-store.mjs`，per-profile 路径预留）。
+- 不做抓取/下载/质检/推荐/订阅 UI。
+
 ## 作品（Work）
 
 一个作品 = 一个壁纸项（多页）：

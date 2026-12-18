@@ -5,7 +5,7 @@
 // 环境变量：
 //   PORT       监听端口，默认 8686
 //   HOST       监听地址，默认 0.0.0.0
-//   DATA_DIR   数据目录，默认 ./data（放 config.json 与 playlists.json）
+//   DATA_DIR   数据目录，默认 ./data（放 config.json、playlists.json 与 R33a 占位 sources/subscriptions/candidates/preferences.json）
 //   AUTH_TOKEN 可选访问令牌；设置后 /api 与 /files 需要 `Authorization: Bearer <token>`
 //
 // 启动流程：加载/初始化存储 → 全量扫描一次（让 /api/health 的数量立刻准确）→ 监听端口。
@@ -18,6 +18,7 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
 import { Store } from './lib/store.mjs';
+import { FeedStore } from './lib/feed-store.mjs';
 import { Api, VERSION } from './lib/api.mjs';
 import { HttpError, forbidden, notFound, unauthorized } from './lib/errors.mjs';
 
@@ -349,25 +350,30 @@ async function serveStatic(req, res, pathname) {
 const store = new Store({ dataDir: DATA_DIR });
 await store.init();
 
-const api = new Api({ store });
+// R33a：每 profile 的订阅预埋占位存储（sources/subscriptions/candidates/preferences）。
+// 33a 无 profile 上下文 → 默认落 DATA_DIR；33b 接入 profile 后按 profiles/<id> 传入（见 feed-store.mjs）。
+const feedStore = new FeedStore({ dataDir: DATA_DIR });
+await feedStore.init();
+
+const api = new Api({ store, feedStore });
 // 封面队列依赖 DATA_DIR 可写；初始化失败只降级（不生成封面），不影响主服务
 try {
   await api.init();
 } catch (err) {
-  console.warn(`[livewallpaper-server] 封面目录初始化失败，本次不生成视频封面：${err.message}`);
+  console.warn(`[nas-server] 封面目录初始化失败，本次不生成视频封面：${err.message}`);
 }
 
-console.log(`[livewallpaper-server] v${VERSION} 数据目录=${DATA_DIR}`);
-console.log(`[livewallpaper-server] roots=${store.config.roots.map((root) => `${root.id}:${root.path}`).join(', ') || '（未配置）'}`);
+console.log(`[nas-server] v${VERSION} 数据目录=${DATA_DIR}`);
+console.log(`[nas-server] roots=${store.config.roots.map((root) => `${root.id}:${root.path}`).join(', ') || '（未配置）'}`);
 
 // 启动先扫一次：让 /api/health 的 wallpaperCount 立刻准确，也让首个页面请求有数据
 try {
   const result = await api.rescan();
   console.log(
-    `[livewallpaper-server] 启动扫描完成：${result.scanned} 个壁纸，耗时 ${result.durationMs}ms${result.truncated ? '（达到上限已截断）' : ''}`,
+    `[nas-server] 启动扫描完成：${result.scanned} 个壁纸，耗时 ${result.durationMs}ms${result.truncated ? '（达到上限已截断）' : ''}`,
   );
 } catch (err) {
-  console.warn(`[livewallpaper-server] 启动扫描失败（服务继续启动）：${err.message}`);
+  console.warn(`[nas-server] 启动扫描失败（服务继续启动）：${err.message}`);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -412,7 +418,7 @@ const server = http.createServer(async (req, res) => {
     const isKnown = err instanceof HttpError;
     status = isKnown ? err.status : 500;
     if (!isKnown || status >= 500) {
-      console.error(`[livewallpaper-server] 处理请求失败 ${req.method} ${req.url}：`, err);
+      console.error(`[nas-server] 处理请求失败 ${req.method} ${req.url}：`, err);
     }
     if (res.headersSent) {
       // 已经在往外吐文件了，没法再写 JSON 响应，直接断开
@@ -442,19 +448,19 @@ server.on('clientError', (err, socket) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`[livewallpaper-server] 监听 http://${HOST}:${PORT}`);
+  console.log(`[nas-server] 监听 http://${HOST}:${PORT}`);
   if (AUTH_TOKEN) {
-    console.log('[livewallpaper-server] 已启用 AUTH_TOKEN 鉴权（/api 与 /files 需要 Bearer token）');
+    console.log('[nas-server] 已启用 AUTH_TOKEN 鉴权（/api 与 /files 需要 Bearer token）');
   } else {
-    console.log('[livewallpaper-server] 未配置 AUTH_TOKEN：局域网内可用；暴露到公网前务必设置 AUTH_TOKEN');
+    console.log('[nas-server] 未配置 AUTH_TOKEN：局域网内可用；暴露到公网前务必设置 AUTH_TOKEN');
   }
 });
 
 /** 优雅退出：停止接收新连接，2 秒兜底强制退出 */
 function shutdown(signal) {
-  console.log(`[livewallpaper-server] 收到 ${signal}，正在停止…`);
+  console.log(`[nas-server] 收到 ${signal}，正在停止…`);
   server.close(() => {
-    console.log('[livewallpaper-server] 已停止');
+    console.log('[nas-server] 已停止');
     process.exit(0);
   });
   setTimeout(() => process.exit(0), 2000).unref();
@@ -463,5 +469,5 @@ function shutdown(signal) {
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('unhandledRejection', (reason) => {
-  console.error('[livewallpaper-server] 未处理的 Promise 拒绝：', reason);
+  console.error('[nas-server] 未处理的 Promise 拒绝：', reason);
 });
