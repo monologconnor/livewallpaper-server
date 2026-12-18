@@ -27,6 +27,14 @@ livewallpaper-server/
 └── README.md
 ```
 
+## Profile（多场景隔离，R33b）
+
+- 数据：`data/profiles.json`（无全局 active）+ `data/profiles/<id>/{config,playlists,sources,subscriptions,candidates,preferences,covers}`；旧 `config.json`/`playlists.json`/`covers` 首次启动无损迁入 `default`，保留 `config.legacy.json` 可回退。
+- 选择：`X-Profile` 请求头首选（WebUI 自动带），媒体/封面 URL 用 `?profile=`；都缺省为 `default`；冲突 400、非法 400、未知 404。
+- API：`/api/profiles` CRUD（default 不可删、名称唯一、上限 64）；health/scan/wallpapers/playlists/export/files/covers 全部带 profile 上下文；WebUI 顶栏 Profile 选择器与管理对话框。
+- 每 profile 独立索引/扫描队列/封面队列/播放列表/占位订阅存储；启动只扫描 default，其余惰性加载。
+- 回退：停服后 `copy config.legacy.json config.json`（旧 playlists/covers 保留）。
+
 ## 克隆
 
 ```bash

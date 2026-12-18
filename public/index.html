@@ -19,6 +19,13 @@
     </div>
 
     <div class="toolbar">
+      <label class="field profile-field">
+        <span class="sr-only">当前 Profile</span>
+        <select id="profile-select" title="当前 Profile（仅保存在本浏览器，不影响其他设备）" aria-label="当前 Profile">
+          <option value="default">默认</option>
+        </select>
+      </label>
+      <button id="btn-profiles" class="btn" type="button" title="管理 Profile">管理 Profile</button>
       <label class="field search-field">
         <span class="sr-only">搜索壁纸</span>
         <input id="search" type="search" placeholder="搜索标题、作者或路径…" autocomplete="off" spellcheck="false">
@@ -90,20 +97,25 @@
   <dialog id="dlg-settings" class="dialog" aria-labelledby="settings-title">
     <form method="dialog" class="dialog-body" id="form-settings">
       <h2 id="settings-title">设置</h2>
+      <p id="settings-profile" class="dialog-tip">当前 Profile：—。壁纸库与扫描上限只作用于当前 Profile。</p>
+      <h3>全局</h3>
       <div class="form-row">
-        <label class="form-label" for="cfg-name">服务器名称</label>
+        <label class="form-label" for="cfg-name">服务器名称 <span class="global-tag">全局</span></label>
         <input id="cfg-name" type="text" maxlength="64" autocomplete="off">
       </div>
       <div class="form-row">
-        <label class="form-label" for="cfg-port">端口（重启后生效）</label>
+        <label class="form-label" for="cfg-port">端口（重启后生效） <span class="global-tag">全局</span></label>
         <input id="cfg-port" type="number" min="1" max="65535">
       </div>
+      <h3>当前 Profile</h3>
       <div class="form-row">
         <label class="form-label" for="cfg-maxfiles">单库扫描上限</label>
         <input id="cfg-maxfiles" type="number" min="1" max="1000000">
       </div>
-      <h3>壁纸库（roots）</h3>
-      <p class="dialog-tip">路径是<b>服务端</b>文件系统上的绝对路径，例如容器里的 <code>/wallpapers</code>。</p>
+      <div class="form-row">
+        <span class="form-label">壁纸库（roots）</span>
+      </div>
+      <p class="dialog-tip">路径是<b>服务端</b>文件系统上的绝对路径，例如容器里的 <code>/wallpapers</code>。仅保存到当前 Profile。</p>
       <div id="roots-editor" class="roots-editor"></div>
       <button id="btn-add-root" class="btn btn-ghost" type="button">+ 添加壁纸库</button>
       <p id="settings-error" class="form-error" hidden></p>
@@ -112,6 +124,26 @@
         <button id="btn-save-settings" value="save" class="btn btn-primary" type="submit">保存</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- Profile 管理：服务端 profile 列表（注册表），当前选择仅保存在本浏览器 -->
+  <dialog id="dlg-profiles" class="dialog" aria-labelledby="profiles-title">
+    <div class="dialog-body">
+      <h2 id="profiles-title">管理 Profile</h2>
+      <p class="dialog-tip">Profile 把壁纸库、播放列表、封面缓存与订阅占位数据分开保存；当前选择只保存在本浏览器，不会影响其他客户端。</p>
+      <ul id="profile-list" class="profile-list" aria-label="Profile 列表"></ul>
+      <div class="profile-create">
+        <label class="form-label" for="profile-new-name">新建 Profile 名称</label>
+        <div class="profile-create-row">
+          <input id="profile-new-name" type="text" maxlength="64" autocomplete="off" placeholder="例如：工作">
+          <button id="btn-profile-create" class="btn btn-primary" type="button">创建</button>
+        </div>
+      </div>
+      <p id="profiles-error" class="form-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button id="btn-profiles-close" class="btn" type="button">关闭</button>
+      </div>
+    </div>
   </dialog>
 
   <!-- 文本输入对话框：新建/重命名播放列表、输入访问令牌 -->

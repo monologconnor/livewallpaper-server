@@ -1118,3 +1118,100 @@ main {
     align-self: center;
   }
 }
+
+/* ---------------------------------------------------------------- R33b Profile */
+
+.profile-field select {
+  max-width: 180px;
+}
+
+.global-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-control);
+  color: var(--text-tertiary);
+  font-size: 11px;
+  vertical-align: 1px;
+}
+
+.profile-list {
+  list-style: none;
+  margin: 0 0 16px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 46vh;
+  overflow: auto;
+}
+
+.profile-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  background: var(--surface-card);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+}
+
+.profile-row.current {
+  border-color: var(--border-accent);
+}
+
+.profile-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.profile-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.profile-id {
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.profile-badge {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-accent-tint-flat);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.profile-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.profile-create {
+  margin-top: 8px;
+}
+
+.profile-create .form-label {
+  display: block;
+  margin-bottom: 8px;
+}
+
+.profile-create-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.profile-create-row input {
+  flex: 1 1 160px;
+}

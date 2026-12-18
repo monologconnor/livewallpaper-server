@@ -5,8 +5,16 @@
 
 // ---------------------------------------------------------------- 状态
 
+// R33b：当前 Profile 只保存在本浏览器（无服务器全局 active）
+const PROFILE_STORAGE_KEY = 'lw.profile';
+
 const state = {
   token: localStorage.getItem('nas-token') || '',
+  /** 当前 Profile id（localStorage，缺省/非法回退 default） */
+  profile: localStorage.getItem(PROFILE_STORAGE_KEY) || 'default',
+  /** 服务端 profile 列表（GET /api/profiles） */
+  profiles: [],
+  profileBusy: false,
   config: null,
   health: null,
   query: { q: '', type: '', root: '', page: 1, size: 60 },
@@ -120,27 +128,66 @@ function reportError(err) {
 
 // ---------------------------------------------------------------- API 客户端
 
-/** 文件 URL：逐段编码 relPath；启用 token 时用 query 参数（<img> 无法带 header） */
-function fileUrl(wallpaper) {
-  const segments = String(wallpaper.relPath || '').split('/').map(encodeURIComponent);
-  let url = `/files/${encodeURIComponent(wallpaper.rootId)}/${segments.join('/')}`;
-  if (state.token) url += `?token=${encodeURIComponent(state.token)}`;
-  return url;
+/** 追加 query 参数（自动处理 ?/&；已存在的同名参数不重复添加） */
+function appendQueryParams(url, params) {
+  const text = String(url);
+  const hashIndex = text.indexOf('#');
+  const base = hashIndex >= 0 ? text.slice(0, hashIndex) : text;
+  const hash = hashIndex >= 0 ? text.slice(hashIndex) : '';
+  const extra = [];
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === null || value === '') continue;
+    if (new RegExp(`[?&]${key}=`).test(base)) continue;
+    extra.push(`${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`);
+  }
+  if (extra.length === 0) return text;
+  return `${base}${base.includes('?') ? '&' : '?'}${extra.join('&')}${hash}`;
 }
 
-/** 视频封面 URL（服务端 /covers/:id）；没有封面返回空串，启用 token 时同样走 query 参数 */
+/** 文件 URL：逐段编码 relPath；媒体无法带 header → 追加 profile + token query */
+function fileUrl(wallpaper) {
+  const segments = String(wallpaper.relPath || '').split('/').map(encodeURIComponent);
+  const url = `/files/${encodeURIComponent(wallpaper.rootId)}/${segments.join('/')}`;
+  return appendQueryParams(url, { profile: state.profile, token: state.token });
+}
+
+/** 视频/作品封面 URL（服务端 /covers/:id 或 /files 原图）；没有封面返回空串；追加 profile + token */
 function coverUrl(wallpaper) {
   const url = wallpaper.cover && wallpaper.cover.url ? String(wallpaper.cover.url) : '';
   if (!url) return '';
-  if (state.token) return `${url}${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(state.token)}`;
-  return url;
+  return appendQueryParams(url, { profile: state.profile, token: state.token });
 }
 
-/** 401 时弹一次令牌输入框，输入后自动重试原请求 */
-async function apiFetch(path, { method = 'GET', body } = {}) {
+/** profile 管理接口（/api/profiles*）不使用 profile 上下文 */
+function isProfilesApiPath(path) {
+  return path === '/api/profiles' || path.startsWith('/api/profiles/') || path.startsWith('/api/profiles?');
+}
+
+/** 当前 profile 不存在（被其他端删除等）：提示并回退 default，再重试一次原请求 */
+async function fallbackToDefaultProfile() {
+  if (state.profile === 'default') return;
+  state.profile = 'default';
+  localStorage.setItem(PROFILE_STORAGE_KEY, 'default');
+  updateProfileSelect();
+  toast('当前 Profile 不存在，已切回默认 Profile', 'error');
+  try {
+    await loadProfiles();
+  } catch {
+    // 列表刷新失败不影响回退后的请求
+  }
+  // 重新加载默认 profile 的数据（不 await，避免与当前调用递归）
+  setTimeout(() => {
+    reloadAllData().catch(reportError);
+  }, 0);
+}
+
+/** 统一请求：非 /api/profiles* 自动带 X-Profile；401 输入令牌重试；profile_not_found 回退 default 重试一次 */
+async function apiFetch(path, { method = 'GET', body, _fallback = false } = {}) {
   const headers = {};
   if (body !== undefined) headers['content-type'] = 'application/json';
   if (state.token) headers.authorization = `Bearer ${state.token}`;
+  const omitProfile = isProfilesApiPath(path);
+  if (!omitProfile) headers['X-Profile'] = state.profile;
 
   const res = await fetch(path, {
     method,
@@ -169,7 +216,7 @@ async function apiFetch(path, { method = 'GET', body } = {}) {
     if (token) {
       state.token = token;
       localStorage.setItem('nas-token', token);
-      return apiFetch(path, { method, body });
+      return apiFetch(path, { method, body, _fallback });
     }
   }
 
@@ -177,6 +224,10 @@ async function apiFetch(path, { method = 'GET', body } = {}) {
     const err = new Error(payload && payload.error ? payload.error.message : `请求失败：HTTP ${res.status}`);
     err.status = res.status;
     err.code = payload && payload.error ? payload.error.code : '';
+    if (err.code === 'profile_not_found' && !omitProfile && !_fallback && state.profile !== 'default') {
+      await fallbackToDefaultProfile();
+      return apiFetch(path, { method, body, _fallback: true });
+    }
     throw err;
   }
   return payload;
@@ -234,13 +285,250 @@ async function loadConfig() {
 
 async function loadHealth() {
   state.health = await apiFetch('/api/health');
+  const profileName = state.health.profile && state.health.profile.name ? state.health.profile.name : state.profile;
   const parts = [
     `v${state.health.version}`,
     `${state.health.wallpaperCount} 张壁纸`,
     `${state.health.playlistCount} 个播放列表`,
     `${state.health.roots.length} 个壁纸库`,
+    `Profile：${profileName}`,
   ];
   $('server-stat').textContent = parts.join(' · ');
+}
+
+/** 重新加载当前 Profile 的配置/健康/壁纸/播放列表 */
+async function reloadAllData() {
+  await loadConfig();
+  await loadHealth();
+  await loadWallpapers();
+  await loadPlaylists();
+}
+
+// ---------------------------------------------------------------- Profile（R33b）
+
+function currentProfile() {
+  return state.profiles.find((profile) => profile.id === state.profile) || null;
+}
+
+function profileLabel(profile) {
+  if (!profile) return state.profile;
+  return profile.isDefault ? `${profile.name}（默认）` : profile.name;
+}
+
+function renderProfileSelect() {
+  const select = $('profile-select');
+  select.textContent = '';
+  for (const profile of state.profiles) {
+    select.appendChild(el('option', { value: profile.id, text: profileLabel(profile) }));
+  }
+  if (!state.profiles.some((profile) => profile.id === state.profile)) {
+    state.profile = 'default';
+    localStorage.setItem(PROFILE_STORAGE_KEY, 'default');
+  }
+  select.value = state.profile;
+  select.disabled = state.profiles.length === 0;
+}
+
+function updateProfileSelect() {
+  const select = $('profile-select');
+  const has = [...select.options].some((option) => option.value === state.profile);
+  if (has) select.value = state.profile;
+  else renderProfileSelect();
+}
+
+async function loadProfiles() {
+  const payload = await apiFetch('/api/profiles');
+  state.profiles = Array.isArray(payload.profiles) ? payload.profiles : [];
+  renderProfileSelect();
+  return payload;
+}
+
+/** 清空与上一个 Profile 相关的 UI 状态（选中/打开详情/预览/分页/根筛选） */
+function clearProfileUiState() {
+  clearSelection();
+  state.activePlaylistId = null;
+  state.addTargetId = null;
+  state.query.page = 1;
+  state.query.root = '';
+  state.wallpapers = { total: 0, page: 1, size: state.query.size, items: [] };
+  state.playlists = [];
+  state.health = null;
+  state.config = null;
+  $('grid').textContent = '';
+  $('playlist-ul').textContent = '';
+  renderPlaylistDetailEmpty();
+  renderSelectionBar();
+  for (const id of ['dlg-preview', 'dlg-work']) {
+    const dialog = $(id);
+    if (dialog && dialog.open) dialog.close();
+  }
+}
+
+/** 切换当前 Profile（只影响本浏览器；先清旧数据，再加载新 Profile） */
+async function switchProfile(id, { silent = false } = {}) {
+  if (state.profileBusy) {
+    updateProfileSelect();
+    return;
+  }
+  if (!state.profiles.some((profile) => profile.id === id)) {
+    toast('Profile 不存在，请刷新后重试', 'error');
+    await loadProfiles().catch(reportError);
+    return;
+  }
+  if (id === state.profile) return;
+  state.profileBusy = true;
+  try {
+    state.profile = id;
+    localStorage.setItem(PROFILE_STORAGE_KEY, id);
+    updateProfileSelect();
+    clearProfileUiState();
+    hideHint();
+    $('server-stat').textContent = '切换 Profile 中…';
+    await reloadAllData();
+    if (!silent) toast(`已切换到 Profile「${profileLabel(currentProfile())}」`, 'ok');
+  } catch (err) {
+    $('server-stat').textContent = '加载 Profile 数据失败';
+    reportError(err);
+  } finally {
+    state.profileBusy = false;
+  }
+}
+
+function showProfilesError(message) {
+  const box = $('profiles-error');
+  if (!message) {
+    box.hidden = true;
+    box.textContent = '';
+    return;
+  }
+  box.textContent = message;
+  box.hidden = false;
+}
+
+function renderProfileList() {
+  const ul = $('profile-list');
+  ul.textContent = '';
+  for (const profile of state.profiles) {
+    const isCurrent = profile.id === state.profile;
+    const actions = [];
+    if (!isCurrent) {
+      actions.push(
+        el('button', {
+          type: 'button',
+          class: 'btn',
+          text: '切换',
+          'aria-label': `切换到 Profile ${profile.name}`,
+          onclick: () => {
+            switchProfile(profile.id).then(() => renderProfileList());
+          },
+        }),
+      );
+    }
+    actions.push(
+      el('button', {
+        type: 'button',
+        class: 'btn btn-ghost',
+        text: '重命名',
+        'aria-label': `重命名 Profile ${profile.name}`,
+        onclick: () => {
+          renameProfileFromDialog(profile).catch(reportError);
+        },
+      }),
+    );
+    const del = el('button', {
+      type: 'button',
+      class: 'btn btn-danger',
+      text: '删除',
+      'aria-label': `删除 Profile ${profile.name}`,
+      onclick: () => {
+        deleteProfileFromDialog(profile).catch(reportError);
+      },
+    });
+    if (profile.isDefault) {
+      del.disabled = true;
+      del.title = '默认 Profile 不可删除';
+    }
+    actions.push(del);
+    ul.appendChild(
+      el('li', { class: `profile-row${isCurrent ? ' current' : ''}` }, [
+        el('div', { class: 'profile-main' }, [
+          el('span', { class: 'profile-name', text: profileLabel(profile) }),
+          isCurrent ? el('span', { class: 'profile-badge', text: '当前' }) : null,
+          el('span', { class: 'profile-id', text: profile.id }),
+        ]),
+        el('div', { class: 'profile-actions' }, actions),
+      ]),
+    );
+  }
+}
+
+async function openProfilesDialog(message = '') {
+  showProfilesError('');
+  try {
+    await loadProfiles();
+  } catch (err) {
+    message = message || err.message;
+  }
+  renderProfileList();
+  if (!$('dlg-profiles').open) $('dlg-profiles').showModal();
+  if (message) showProfilesError(message);
+  $('profile-new-name').focus();
+}
+
+async function createProfileFromDialog() {
+  const input = $('profile-new-name');
+  const name = input.value.trim();
+  if (!name) {
+    showProfilesError('请输入 Profile 名称');
+    input.focus();
+    return;
+  }
+  try {
+    const created = await apiFetch('/api/profiles', { method: 'POST', body: { name } });
+    input.value = '';
+    showProfilesError('');
+    toast(`已创建 Profile「${created.name}」，点「切换」即可使用`, 'ok');
+    await loadProfiles();
+    renderProfileList();
+  } catch (err) {
+    showProfilesError(err.message);
+  }
+}
+
+async function renameProfileFromDialog(profile) {
+  $('dlg-profiles').close();
+  let message = '';
+  const name = await askText('重命名 Profile', '新名称：', profile.name);
+  if (name !== null) {
+    try {
+      await apiFetch(`/api/profiles/${encodeURIComponent(profile.id)}`, { method: 'PATCH', body: { name } });
+      toast('Profile 已重命名', 'ok');
+      await loadProfiles();
+    } catch (err) {
+      message = err.message;
+    }
+  }
+  await openProfilesDialog(message);
+}
+
+async function deleteProfileFromDialog(profile) {
+  if (profile.isDefault) return;
+  const ok = window.confirm(
+    `确定删除 Profile「${profile.name}」？会删除它的播放列表、封面缓存与占位数据，不会删除壁纸库中的源文件。`,
+  );
+  if (!ok) return;
+  try {
+    if (profile.id === state.profile) {
+      // 删除当前 Profile 前先切回 default（清旧数据并加载默认数据）
+      await switchProfile('default', { silent: true });
+    }
+    await apiFetch(`/api/profiles/${encodeURIComponent(profile.id)}`, { method: 'DELETE' });
+    toast('Profile 已删除', 'ok');
+    await loadProfiles();
+    renderProfileList();
+  } catch (err) {
+    showProfilesError(err.message);
+  }
 }
 
 function renderRootFilter() {
@@ -809,6 +1097,10 @@ function showView(view) {
 function openSettings() {
   const config = state.config;
   if (!config) return;
+  const scope = $('settings-profile');
+  if (scope) {
+    scope.textContent = `当前 Profile：${profileLabel(currentProfile())}。壁纸库（roots）与扫描上限只作用于当前 Profile；服务器名称/端口为全局设置。`;
+  }
   $('cfg-name').value = config.server.name;
   $('cfg-port').value = String(config.server.port);
   $('cfg-maxfiles').value = String(config.scan.maxFiles);
@@ -935,6 +1227,25 @@ function bindEvents() {
   $('btn-settings').addEventListener('click', openSettings);
   $('btn-add-root').addEventListener('click', () => $('roots-editor').appendChild(rootRow()));
 
+  // R33b：Profile 选择器（只影响本浏览器）+ 管理对话框
+  $('profile-select').addEventListener('change', () => {
+    switchProfile($('profile-select').value).catch(reportError);
+  });
+  $('btn-profiles').addEventListener('click', () => {
+    openProfilesDialog().catch(reportError);
+  });
+  $('btn-profiles-close').addEventListener('click', () => $('dlg-profiles').close());
+  $('dlg-profiles').addEventListener('close', () => showProfilesError(''));
+  $('btn-profile-create').addEventListener('click', () => {
+    createProfileFromDialog().catch(reportError);
+  });
+  $('profile-new-name').addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      createProfileFromDialog().catch(reportError);
+    }
+  });
+
   $('form-settings').addEventListener('submit', (event) => {
     // 取消按钮交给 dialog 默认关闭行为
     if (event.submitter && event.submitter.value === 'cancel') return;
@@ -1024,10 +1335,9 @@ function bindEvents() {
 async function init() {
   bindEvents();
   try {
-    await loadConfig();
-    await loadHealth();
-    await loadWallpapers();
-    await loadPlaylists();
+    // 先取 profile 列表（无 profile 上下文），校正本地保存的选择（不存在 → default），再加载数据
+    await loadProfiles();
+    await reloadAllData();
   } catch (err) {
     reportError(err);
     $('server-stat').textContent = '连接服务端失败';

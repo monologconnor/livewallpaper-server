@@ -5,10 +5,14 @@
 // 环境变量：
 //   PORT       监听端口，默认 8686
 //   HOST       监听地址，默认 0.0.0.0
-//   DATA_DIR   数据目录，默认 ./data（放 config.json、playlists.json 与 R33a 占位 sources/subscriptions/candidates/preferences.json）
-//   AUTH_TOKEN 可选访问令牌；设置后 /api 与 /files 需要 `Authorization: Bearer <token>`
+//   DATA_DIR   数据目录，默认 ./data。R33b 起：profiles.json 注册表 + profiles/<id>/{config,playlists,占位,covers}；
+//              data/config.json 只保留全局 server 段（旧 roots/scan 迁移到 profiles/default/config.json，
+//              旧 config.json 备份为 config.legacy.json；旧 playlists.json/covers 保留作回退）。
+//   AUTH_TOKEN 可选访问令牌；设置后 /api（含 /api/profiles*）、/files、/covers 需要 `Authorization: Bearer <token>`
+//              （/files、/covers 另允许 ?token=）
 //
-// 启动流程：加载/初始化存储 → 全量扫描一次（让 /api/health 的数量立刻准确）→ 监听端口。
+// 启动流程：初始化 registry/迁移 → 只加载并扫描 default → 监听端口；其它 profile 首次请求时惰性加载。
+// 每请求的 profile 由 X-Profile（首选）或 ?profile= 指定，都无 = default；/api/profiles* 不需要 profile 上下文。
 
 import http from 'node:http';
 import fs from 'node:fs';
@@ -17,8 +21,7 @@ import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
-import { Store } from './lib/store.mjs';
-import { FeedStore } from './lib/feed-store.mjs';
+import { ProfileRegistry, resolveProfileRequest, DEFAULT_PROFILE_ID } from './lib/profiles.mjs';
 import { Api, VERSION } from './lib/api.mjs';
 import { HttpError, forbidden, notFound, unauthorized } from './lib/errors.mjs';
 
@@ -81,9 +84,16 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   res.end(body);
 }
 
-/** 一行访问日志：时间 方法 路径 状态码 耗时 */
-function logRequest(req, status, startedAt) {
-  console.log(`${new Date().toISOString()} ${req.method} ${req.url} ${status} ${Date.now() - startedAt}ms`);
+/** 一行访问日志：时间 方法 路径 状态码 耗时 [profile] */
+function logRequest(req, status, startedAt, profileId = null) {
+  const tag = profileId ? ` profile=${profileId}` : '';
+  console.log(`${new Date().toISOString()} ${req.method} ${req.url} ${status} ${Date.now() - startedAt}ms${tag}`);
+}
+
+/** 取请求头 X-Profile（Node 对重复头会合并为逗号串；非字符串按空处理） */
+function headerProfile(req) {
+  const raw = req.headers['x-profile'];
+  return typeof raw === 'string' ? raw : '';
 }
 
 /** URL 段解码；非法编码返回 400 */
@@ -195,8 +205,8 @@ function parseRange(header, size) {
   return { start, end: Math.min(end, size - 1) };
 }
 
-/** 处理 `/files/:rootId/*`：防目录穿越 + 支持 Range（视频预览拖动进度条） */
-async function serveFile(req, res, rawPathname) {
+/** 处理 `/files/:rootId/*`（所选 profile 的 roots）：防目录穿越 + 支持 Range（视频预览拖动进度条） */
+async function serveFile(req, res, rawPathname, profileId) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     throw new HttpError(405, 'method_not_allowed', '只支持 GET/HEAD');
   }
@@ -218,7 +228,9 @@ async function serveFile(req, res, rawPathname) {
     }
   }
 
-  const root = store.config.roots.find((item) => item.id === rootId);
+  // 只在该 profile 的 roots 中查找（root 必须属于所选 profile；跨 profile root → 404）
+  const roots = await api.getProfileRoots(profileId);
+  const root = roots.find((item) => item.id === rootId);
   if (!root) throw notFound('root_not_found', `未知 root：${rootId}`);
 
   const base = path.resolve(root.path);
@@ -288,17 +300,18 @@ async function serveFile(req, res, rawPathname) {
 const COVER_ID_RE = /^[0-9a-f]{16}$/;
 
 /**
- * 处理 `GET /covers/:id`：返回视频封面 JPEG。
- * id 只允许 16 位 hex，拼出来的路径不可能越出 DATA_DIR/covers。
+ * 处理 `GET /covers/:id`：返回所选 profile 的视频封面 JPEG。
+ * id 只允许 16 位 hex，拼出来的路径不可能越出 profiles/<id>/covers。
  */
-async function serveCover(req, res, pathname) {
+async function serveCover(req, res, pathname, profileId) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
     throw new HttpError(405, 'method_not_allowed', '只支持 GET/HEAD');
   }
   const id = pathname.slice('/covers/'.length);
   if (!COVER_ID_RE.test(id)) throw notFound('cover_not_found', '封面 id 必须是 16 位十六进制');
 
-  const file = path.join(api.coversDir, `${id}.jpg`);
+  const coversDir = await api.getCoversDir(profileId);
+  const file = path.join(coversDir, `${id}.jpg`);
   let stat;
   try {
     stat = await fsp.stat(file);
@@ -347,38 +360,35 @@ async function serveStatic(req, res, pathname) {
 
 // ---------------------------------------------------------------- 启动
 
-const store = new Store({ dataDir: DATA_DIR });
-await store.init();
+// R33b：多 profile。registry 负责 profiles.json/迁移/default 目录；Api 为每 profile 维护独立 runtime。
+// 启动只加载/扫描 default；其它 profile 在首次请求时惰性加载（见 lib/api.mjs）。
+const registry = new ProfileRegistry({ dataDir: DATA_DIR });
+await registry.init();
 
-// R33a：每 profile 的订阅预埋占位存储（sources/subscriptions/candidates/preferences）。
-// 33a 无 profile 上下文 → 默认落 DATA_DIR；33b 接入 profile 后按 profiles/<id> 传入（见 feed-store.mjs）。
-const feedStore = new FeedStore({ dataDir: DATA_DIR });
-await feedStore.init();
-
-const api = new Api({ store, feedStore });
-// 封面队列依赖 DATA_DIR 可写；初始化失败只降级（不生成封面），不影响主服务
-try {
-  await api.init();
-} catch (err) {
-  console.warn(`[nas-server] 封面目录初始化失败，本次不生成视频封面：${err.message}`);
-}
-
+const api = new Api({ registry });
 console.log(`[nas-server] v${VERSION} 数据目录=${DATA_DIR}`);
-console.log(`[nas-server] roots=${store.config.roots.map((root) => `${root.id}:${root.path}`).join(', ') || '（未配置）'}`);
 
-// 启动先扫一次：让 /api/health 的 wallpaperCount 立刻准确，也让首个页面请求有数据
+// 启动先加载 default 并扫一次：让 /api/health 的 wallpaperCount 立刻准确，也让首个页面请求有数据
 try {
-  const result = await api.rescan();
+  const result = await api.init();
   console.log(
-    `[nas-server] 启动扫描完成：${result.scanned} 个壁纸，耗时 ${result.durationMs}ms${result.truncated ? '（达到上限已截断）' : ''}`,
+    `[nas-server] 默认 profile 启动扫描完成：${result.scanned} 个壁纸，耗时 ${result.durationMs}ms${result.truncated ? '（达到上限已截断）' : ''}`,
   );
 } catch (err) {
-  console.warn(`[nas-server] 启动扫描失败（服务继续启动）：${err.message}`);
+  console.warn(`[nas-server] 默认 profile 启动加载/扫描失败（服务继续启动）：${err.message}`);
+}
+try {
+  const defaultRoots = await api.getProfileRoots(DEFAULT_PROFILE_ID);
+  console.log(`[nas-server] default roots=${defaultRoots.map((root) => `${root.id}:${root.path}`).join(', ') || '（未配置）'}`);
+} catch {
+  // default 配置不可读时已在上面告警；不阻塞启动
 }
 
 const server = http.createServer(async (req, res) => {
   const startedAt = Date.now();
   let status = 500;
+  /** @type {string|null} 本次请求解析出的 profile（仅日志用；/api/profiles* 为 null） */
+  let profileId = null;
   try {
     const url = new URL(req.url || '/', 'http://localhost');
     const pathname = url.pathname;
@@ -389,8 +399,13 @@ const server = http.createServer(async (req, res) => {
     if (isApi) {
       checkAuth(req, url, { allowQueryToken: false });
       const apiPath = decodeSegment(pathname.slice('/api'.length));
+      // /api/profiles* 是 registry 管理，不需要 profile 上下文；其余 API 先解析 header/query（冲突/非法 → 400）
+      const isProfilesApi = apiPath === '/profiles' || apiPath.startsWith('/profiles/');
+      profileId = isProfilesApi
+        ? null
+        : resolveProfileRequest({ header: headerProfile(req), query: url.searchParams.get('profile') });
       const body = await readJsonBody(req);
-      const result = await api.handle(req.method, apiPath, url.searchParams, body);
+      const result = await api.handle(req.method, apiPath, url.searchParams, body, profileId || DEFAULT_PROFILE_ID);
       status = result.status;
       sendJson(res, result.status, result.payload);
       return;
@@ -398,7 +413,8 @@ const server = http.createServer(async (req, res) => {
 
     if (isFiles) {
       checkAuth(req, url, { allowQueryToken: true });
-      await serveFile(req, res, pathname);
+      profileId = resolveProfileRequest({ header: headerProfile(req), query: url.searchParams.get('profile') });
+      await serveFile(req, res, pathname, profileId);
       status = res.statusCode;
       return;
     }
@@ -406,7 +422,8 @@ const server = http.createServer(async (req, res) => {
     // 封面和 /files 一样：无 AUTH_TOKEN 时不鉴权，启用时同样校验（<img> 只能走 query token）
     if (isCovers) {
       checkAuth(req, url, { allowQueryToken: true });
-      await serveCover(req, res, pathname);
+      profileId = resolveProfileRequest({ header: headerProfile(req), query: url.searchParams.get('profile') });
+      await serveCover(req, res, pathname, profileId);
       status = res.statusCode;
       return;
     }
@@ -435,7 +452,7 @@ const server = http.createServer(async (req, res) => {
       },
     }, headers);
   } finally {
-    logRequest(req, status, startedAt);
+    logRequest(req, status, startedAt, profileId);
   }
 });
 
