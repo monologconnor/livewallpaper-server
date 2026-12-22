@@ -3,6 +3,7 @@
 壁纸索引与播放列表服务端，带原生 WebUI；可部署在任何支持 Docker 或 Node.js 22+ 的主机（NAS、Linux、Windows、K8s）。
 **零外部 npm 依赖**：只用 Node.js 内置模块，不需要 `npm install`，镜像里没有 `node_modules`。
 视频封面由系统 `ffmpeg` 截帧生成（不是 npm 依赖；没有 ffmpeg 时视频退化为播放占位）。
+支持 **Pixiv 用户订阅源（MVP）**：按用户 ID/主页添加订阅、浏览该用户作品；点「喜欢该作品」= 把作品所有页保存到当前 Profile 的壁纸库成为普通 Work（本地落盘，不写 Pixiv 收藏）。
 
 Windows 客户端与设计文档在主仓库：https://github.com/GiantappMan/livewallpaper
 
@@ -10,10 +11,12 @@ Windows 客户端与设计文档在主仓库：https://github.com/GiantappMan/li
 livewallpaper-server/
 ├── server.mjs          HTTP 服务：路由、/api 网关、/files 文件流、/covers 封面、WebUI 静态托管
 ├── lib/
-│   ├── api.mjs         /api/* 处理函数（健康检查、扫描、壁纸、播放列表、导出、Profile、订阅占位）
+│   ├── api.mjs         /api/* 处理函数（健康检查、扫描、壁纸、播放列表、导出、Profile、订阅/任务）
 │   ├── profiles.mjs    Profile 注册表、默认迁移、X-Profile / ?profile 解析
-│   ├── feed-store.mjs  订阅占位存储（sources/subscriptions/candidates/preferences，只读预埋）
-│   ├── sources/registry.mjs  来源适配器注册表（R33a 预埋，当前为空）
+│   ├── subscriptions.mjs  订阅 CRUD、作品缓存/TTL、缩略图/头像代理、喜欢=下载落盘任务队列
+│   ├── feed-store.mjs  订阅存储（sources/subscriptions/candidates/preferences；原子写）
+│   ├── sources/registry.mjs  来源适配器注册表（当前注册 pixiv）
+│   ├── sources/pixiv.mjs  Pixiv 适配器：目标解析、公开 AJAX 抓取、限速/重试/超时/凭证读取
 │   ├── covers.mjs      视频封面：ffmpeg 截帧、串行队列、.part 原子写、失败重试
 │   ├── scanner.mjs     递归扫描器：类型识别、稳定 id、忽略目录、上限截断、Work（work.json）
 │   ├── store.mjs       config.json / playlists.json 读写（原子写 + 损坏自动备份重建）
@@ -21,9 +24,10 @@ livewallpaper-server/
 ├── public/
 │   ├── index.html      WebUI 骨架
 │   ├── app.js          WebUI 交互（原生 JS，无构建；含 Profile 选择器/管理）
+│   ├── subscriptions.js  WebUI 订阅页（添加/浏览/喜欢落盘/R-18 锁定）
 │   └── style.css       深色主题样式
-├── data/               运行时数据，不入库：profiles.json、profiles/<id>/{config,playlists,占位,covers}、
-│                       config.json（全局 server 段）、config.legacy.json（迁移备份）
+├── data/               运行时数据，不入库：profiles.json、profiles/<id>/{config,playlists,占位,covers,subscription-works,thumbs}、
+│                       config.json（全局 server 段）、config.legacy.json（迁移备份）；可选 pixiv-credentials.json（0600）
 ├── scripts/            build-image.sh / build-image.ps1：镜像构建脚本（支持多架构）
 ├── Dockerfile          通用镜像：node:22-alpine + ffmpeg + tzdata，多架构
 ├── .dockerignore       构建上下文排除 data/、node_modules 等
@@ -82,6 +86,15 @@ node server.mjs
 | `AUTH_TOKEN` | 空（不鉴权） | 设置后 `/api`、`/files`、`/covers` 需要 `Authorization: Bearer <token>`。**启用后当前 Windows 客户端会 401**，详见「部署要点」 |
 | `FFMPEG_PATH` | `ffmpeg` | ffmpeg 可执行文件路径（不在 PATH 里时指定） |
 | `TZ` | `UTC`（镜像内） | 时区（镜像已装 tzdata），如 `Asia/Shanghai`；影响日志/时间显示 |
+| `PIXIV_COOKIE` | 空（匿名） | 可选 Pixiv 登录 Cookie（如 `PHPSESSID=...`）；只放服务端 env/凭证文件，绝不进日志/API/仓库。公开作品可匿名读；受限/R-18 可能需要 |
+| `PIXIV_CREDENTIALS_FILE` | `$DATA_DIR/pixiv-credentials.json` | 可选凭证文件（JSON `{"cookie":"..."}`，建议 `chmod 600`）；`PIXIV_COOKIE` 优先 |
+| `PIXIV_BASE_URL` | `https://www.pixiv.net` | **仅测试用**：指向本地 mock 上游；生产保持默认 |
+| `PIXIV_TIMEOUT_MS` / `PIXIV_IMAGE_TIMEOUT_MS` | `15000` / `30000` | 上游 JSON / 图片请求超时（ms） |
+| `PIXIV_MAX_RETRIES` / `PIXIV_RETRY_BASE_MS` | `2` / `400` | 瞬时失败（超时、429、5xx）有限重试次数 / 指数退避基数；429 遵守 Retry-After（有上限） |
+| `PIXIV_MAX_CONCURRENCY` / `PIXIV_MIN_INTERVAL_MS` | `2` / `150` | 上游并发上限 / 最小请求间隔（礼貌抓取，可按 NAS 出口调整） |
+| `PIXIV_CACHE_TTL_MS` | `600000` | 订阅作品缓存有效期（10 分钟）；到期浏览时自动同步（仅启用中的订阅） |
+| `PIXIV_MAX_WORKS` / `PIXIV_MAX_PAGES` / `PIXIV_MAX_PAGE_BYTES` | `300` / `200` / `50MB` | 单用户最多抓取作品数 / 单作品页数上限 / 单页图片大小上限 |
+| `PIXIV_SAVE_QUEUE_MAX` | `20` | 每 Profile 保存（喜欢落盘）排队上限；队列并发 1 |
 
 ```bash
 PORT=9000 DATA_DIR=/var/lib/livewallpaper AUTH_TOKEN='一段随机长字符串' node server.mjs
@@ -109,7 +122,7 @@ docker run -d --name livewallpaper-server \
 
 ```bash
 cd livewallpaper-server
-cp .env.example .env        # 编辑 .env：WALLPAPER_DIR 必填；HOST_PORT / TZ 可选
+cp .env.example .env        # 编辑 .env：WALLPAPER_DIR 必填；HOST_PORT / TZ 可选；PIXIV_COOKIE 可选（见下）
 docker compose up -d --build
 docker compose ps           # 应显示 healthy
 docker compose logs -f
@@ -154,6 +167,7 @@ powershell -File scripts\build-image.ps1 -Multi -Push                    # Windo
    `covers/` 原样保留不删，并写 `.migration-profile-v1.json` 标记。迁移后 `data/config.json` 只剩全局 `server` 段。
    回退到旧版 v1 服务端：停服，把 `config.legacy.json` 复制回 `config.json`，再启动旧镜像（旧 playlists/covers 一直在原处）。
 9. 建议：端口只在内网/可信网段开放；不要直接把 8686 做公网端口映射（见下方「反向代理 / HTTPS / 大文件」与「安全说明」）。
+10. **Pixiv 订阅（可选）**：NAS/容器需要能出网访问 `www.pixiv.net`、`i.pximg.net`（443）。公开作品匿名可读；如需 R-18/受限内容或更稳定的访问，可在 `.env` 增加 `PIXIV_COOKIE=...`（compose 已透传），或把 JSON `{"cookie":"..."}` 放到数据卷的 `pixiv-credentials.json` 并 `chmod 600`（容器内 `/data/pixiv-credentials.json`）。Cookie 只留在服务端，不会出现在 API/WebUI/日志/镜像/仓库里；不要提交 `.env` 或凭证文件。不配置也能添加订阅和浏览公开作品，受限错误会明确返回 `auth_required`。
 
 ### 部署要点
 
@@ -229,11 +243,18 @@ Base `/api`，响应 `application/json; charset=utf-8`；错误统一 `{"error":
 | GET | `/api/export` | 客户端全量同步快照 `{version, serverTime, wallpapers, playlists, profile}` |
 | GET / POST | `/api/profiles` | Profile 列表 / 新建 `{name, roots?, scan?}` → 201（不使用 profile 上下文） |
 | GET / PATCH / DELETE | `/api/profiles/:id` | 单条 / 改名 `{name}` / 删除（default 不可删，删除只删服务端数据不碰壁纸库） |
-| GET | `/api/sources` | 只读：空来源适配器注册表 + configured（R33a 占位） |
-| GET | `/api/subscriptions`、`/api/subscriptions/:id` | 只读占位（当前恒空） |
-| GET | `/api/candidates`、`/api/preferences` | 只读占位（当前恒空）；以上占位接口的写操作返回 501 `not_implemented` |
+| GET | `/api/sources` | 只读：适配器列表（含 `pixiv` 及 capabilities）+ `configured` + `sourceStatus.pixiv.{available,authConfigured}` |
+| GET / POST | `/api/subscriptions` | 订阅列表 `{schema,readonly:false,total,items,sourceStatus}` / 新建 `{source:"pixiv", target:"<数字ID或主页URL>", name?}` → 201 `{subscription}` |
+| GET / PATCH / DELETE | `/api/subscriptions/:id` | 单条 `{subscription}` / 改 `{name?, enabled?, intervalMin?}` / 删除 `{deleted:true,id}`（不删除已落盘作品） |
+| POST | `/api/subscriptions/:id/sync` | 立即同步该用户作品（更新缓存/lastSyncAt/lastError）→ `{ok,subscription,syncedAt,total,added,removed,...}` |
+| GET | `/api/subscriptions/:id/works?page=&pageSize=` | 浏览缓存作品（默认 pageSize 24，上限 50；兼容 `size`；`?refresh=1` 强制同步，`?hideR18=1` 隐藏 R-18）：`{items,total,page,pageSize,hasMore,subscription,...}` |
+| POST | `/api/subscriptions/:id/works/:sourceId/like` | 喜欢=落盘保存（幂等）：200 `{saved:true,alreadySaved:true,saveState:"saved",inLibrary:true,...}` 或 202 `{saved:false,saveState:"queued",progress:{done,total},jobId,workId,inLibrary:false,...}` |
+| GET | `/api/works-save-jobs/:jobId` | 保存任务进度/结果：`{id,status:"queued"|"running"|"done"|"failed",progress,receivedBytes,error,result,...}` |
+| GET | `/api/candidates`、`/api/preferences` | 只读（`preferences` 含内部写入的 `kind:"like"` 喜欢/落盘记录）；外部写操作仍 501 `not_implemented` |
 | GET | `/files/:rootId/*` | 文件流（HTTP 模式与 WebUI 预览），支持 Range，防目录穿越 |
 | GET | `/covers/:id` | 视频封面 JPEG（`id` 为 16 位 hex），404 JSON 表示还没生成 |
+| GET | `/thumbs/:subscriptionId/:sourceId` | Pixiv 订阅作品缩略图的服务端代理/缓存（R-18 需 `?includeR18=1` 或 `X-Include-R18: 1`） |
+| GET | `/avatars/:subscriptionId` | Pixiv 订阅用户头像的服务端代理/缓存 |
 | GET | `/` | WebUI |
 
 约定：
@@ -244,16 +265,101 @@ Base `/api`，响应 `application/json; charset=utf-8`；错误统一 `{"error":
 - `expand=items` 时若成员在当前索引里找不到，会被跳过，并额外返回 `missingCount`。
   （播放列表原始 `items` 里的失效 id 不会被静默删除，`PUT /items` 才会真正覆盖。）
 - 扫描上限由 `scan.maxFiles` 控制（默认 20000），超出时 `truncated=true` 并跳过剩余文件。
-- 除 `/api/profiles*` 外，所有 `/api/*`、`/files/*`、`/covers/*` 都属于 `X-Profile` 请求头（首选）或 `?profile=` 指定的 profile，缺省为 `default`；两者冲突 400 `profile_conflict`、非法 400 `invalid_profile`、未知 404 `profile_not_found`。`/files`、`/covers` 没有 header 能力，需在 URL 带 `?profile=<id>`。
-- `/files` 与 `/covers` 的 `?token=` 只用于浏览器媒体元素；`/api/*` 只接受 `Authorization: Bearer`。当前 Windows 客户端不发送 token，启用 `AUTH_TOKEN` 前请读「部署要点」。
+- 除 `/api/profiles*` 外，所有 `/api/*`、`/files/*`、`/covers/*`、`/thumbs/*`、`/avatars/*` 都属于 `X-Profile` 请求头（首选）或 `?profile=` 指定的 profile，缺省为 `default`；两者冲突 400 `profile_conflict`、非法 400 `invalid_profile`、未知 404 `profile_not_found`。没有 header 能力的 URL 需带 `?profile=<id>`。
+- `/files`、`/covers`、`/thumbs`、`/avatars` 的 `?token=` 只用于浏览器媒体元素；`/api/*` 只接受 `Authorization: Bearer`。当前 Windows 客户端不发送 token，启用 `AUTH_TOKEN` 前请读「部署要点」。
 
-## 订阅预埋（R33a）
+## Pixiv 用户订阅源（MVP）
 
-- `work.json` 可选字段：`state`（`local` / `metadata-only`）、`subscriptionId`、`pages[].remoteUrl/size/mime`；metadata-only 页 `cover` 可缺省。
-- 只读占位 API：`/api/sources`、`/api/subscriptions`、`/api/candidates`、`/api/preferences`；写操作返回 `501 not_implemented`。
-- 空 sources 适配器注册表（`lib/sources/registry.mjs`）；占位存储（`lib/feed-store.mjs`，per-profile 路径预留）。
-- 不做抓取/下载/质检/推荐/订阅 UI。
-- **现状（R33a 仅预埋）**：没有任何真实来源适配器（Pixiv 等均未注册），也不支持添加订阅、浏览订阅、喜欢/收藏落盘或下载任务；所有写接口返回 501。后续接入 Pixiv 订阅源需要新增：真实 source adapter（list/fetch）、可写订阅/候选/偏好存储、任务队列与凭证安全存储、下载落地 Work 目录与去重/限速策略。
+> 范围：订阅一个 Pixiv 用户 → 浏览该用户公开的插画/漫画 → 点「喜欢该作品」把作品全部页保存到当前 Profile 的壁纸库（成为普通 Work）。
+> **不做**：Pixiv 站内 like/收藏、客户端登录、批量下载、取消已保存作品、ugoira 动图保存、定时自动同步（当前为手动/缓存 TTL 惰性同步）、多来源（当前仅 `pixiv`）。
+
+### 凭证（可选；只留服务端）
+
+- 公开作品匿名可读。受限/R-18 内容上游要求登录时返回 `403 auth_required`，不会崩溃或绕过限制。
+- 提供方式（任选其一，`PIXIV_COOKIE` 环境变量优先）：
+  1. 环境变量 `PIXIV_COOKIE`（`.env` / compose 已透传；`docker run -e PIXIV_COOKIE=...`）；
+  2. 文件 `PIXIV_CREDENTIALS_FILE`（默认 `DATA_DIR/pixiv-credentials.json`），内容 `{"cookie":"PHPSESSID=..."}`，建议权限 `0600`
+     （权限过宽会在首次请求时告警，但不会打印内容）。
+- 服务端只在请求 Pixiv 上游（同源或 `pixiv.net`/`pximg.net` 域）时附带 Cookie；不写 profile JSON、不进 API 响应、不进日志、不进镜像。
+  `.gitignore`/`.dockerignore` 已排除 `.env`；`data/` 本就不入库，请勿提交凭证文件。
+- 上游地址 `PIXIV_BASE_URL` 默认 `https://www.pixiv.net`，**仅测试时**指向本地 mock（自动化测试完全不访问真实 Pixiv）。
+
+### 最终 API 契约（与客户端 UX 对齐；细节以 `lib/api.mjs` 实现为准）
+
+所有路径带当前 `X-Profile`（缺省 `default`）；错误沿用 `{"error":{"code","message",...}}`（如 `already_subscribed` 同时带 `error.existingId` 与顶层 `existingId`）。
+
+- `POST /api/subscriptions` body `{source:"pixiv", target, name?}`（`target` 可为数字 ID/字符串、`https://www.pixiv.net/users/<id>` 用户主页 URL；不支持作品链接/按用户名解析；`name` 为备注，≤40 字）
+  → `201 {subscription}`；`409 already_subscribed`（带 `existingId`）；`400 invalid_target/invalid_source/unsupported_source/invalid_name/invalid_interval`；`404 user_not_found`；`403 auth_required`；`429 rate_limited`；`504 upstream_timeout`；`502 upstream_error/upstream_bad_response`。
+- `GET /api/subscriptions` → `{schema:1, readonly:false, total, items:[Subscription], sourceStatus:{pixiv:{available,authConfigured}}}`（按添加顺序）。
+- `GET /api/subscriptions/:id` → `{subscription}`；未知 id → `404 not_found`。
+- `PATCH /api/subscriptions/:id` body `{name?, enabled?, intervalMin?}`（`name` 可空字符串清除备注；`enabled` 仅影响后续自动同步，不删缓存/作品；`intervalMin` 5–10080 分钟）→ `{subscription}`。
+- `DELETE /api/subscriptions/:id` → `{deleted:true, ok:true, id}`；未知 → `404 not_found`。只删订阅与缓存/缩略图，**不删除已落盘作品**。
+- `POST /api/subscriptions/:id/sync` body `{}` → `200 {ok:true, subscription, syncedAt, total, totalIds, truncated, skipped, added, removed}`；失败会写入 `lastError` 并返回对应上游错误码。
+- `GET /api/subscriptions/:id/works?page=1&pageSize=24`（`pageSize` 默认 24、上限 50；兼容 `size`；`refresh=1` 强制同步；`hideR18=1` 隐藏 R-18）
+  → `{schema:1, subscriptionId, subscription:Subscription, total, page, pageSize, size, hasMore, items:[WorkItem], r18Count, r18Hidden, fetchedAt, stale, truncated, lastSyncAt, error}`。
+  缓存缺失/TTL 到期且订阅 `enabled` 时自动同步；自动同步失败但已有旧缓存 → 返回旧缓存并带 `stale:true` + `error:{code,message}`；无缓存则直接返回错误（`auth_required`/`rate_limited`/`upstream_timeout`/`upstream_error`…）。
+- `POST /api/subscriptions/:id/works/:sourceId/like` body 可空（`{allowR18?:true}` 仅为兼容，不强制；`like` 调用本身即用户显式操作，不自动保存任何作品）
+  → 已落盘/已存在本地同 id：`200 {saved:true, alreadySaved:true, saveState:"saved", saved..., inLibrary:true, workId, jobId:null, job:null}`；
+  新任务或已有进行中任务：`202 {saved:false, alreadySaved:false, alreadySaving, saveState:"queued", progress:{done,total}, workId, subscriptionId, inLibrary:false, jobId, job}`。
+  幂等：重复点击返回现有状态/任务，不重复下载；失败后可再次调用重试（新任务）。
+  错误：`400 invalid_work_id/unsupported_work/too_many_pages`，`404 not_found/work_not_found`，`409 no_library_root/library_root_missing/library_root_not_writable/work_dir_conflict`，`429 save_queue_full`。
+- `GET /api/works-save-jobs/:jobId` → `{id, subscriptionId, sourceId, workId, status:"queued"|"running"|"done"|"failed", progress:{done,total}, receivedBytes, createdAt, updatedAt, startedAt, finishedAt, error:null|{code,message,causeCode?}, result:null|{saved,alreadySaved,workId,subscriptionId,workDir,pageCount,sizeBytes,quality:{original,regular},fallbacks:[],warning}}`；未知/非法 id → `404 job_not_found`（任务记录仅保留在当前服务进程内，最近 100 条）。
+- `GET /api/sources` → `{schema:1, readonly:true, adapters:[{id:"pixiv",name,description,capabilities:["subscribe","browse","like","thumbnail"]}], configured:[], sourceStatus}`。
+- `GET /api/preferences` → `{schema:1, readonly:true, total, items}`：包含 `{id:"like:pixiv:<sourceId>", kind:"like", source:"pixiv", sourceId, workId:"pixiv:<id>", sourceUrl, subscriptionId, saved:true, likedAt, savedAt, jobId?}`。外部 `POST/PATCH/DELETE` 仍 `501 not_implemented`；`/api/candidates` 仍为空只读占位。
+- `GET /thumbs/:subscriptionId/:sourceId`（兼容 `?profile=&token=`；R-18 需 `?includeR18=1` 或 `X-Include-R18: 1`，否则 `403 r18_not_allowed`）→ 图片流（服务端代抓并缓存 `profiles/<id>/thumbs/<subId>__<sourceId>.bin`）。
+- `GET /avatars/:subscriptionId`（兼容 `?profile=&token=`）→ 头像流（服务端代抓并缓存）；API 返回的 `avatarUrl` 为 `/avatars/<subId>` 代理路径，不是 Pixiv 上游 URL。
+
+**Subscription 字段**：`id`（`sub_` + sha1(`pixiv:<userId>`) 前 12 位，稳定）、`source:"pixiv"`、`target`、`userId`、`name`（备注，可 `null`）、`displayName`（Pixiv 用户名）、`avatarUrl`（`/avatars/<id>` 或 `null`）、`enabled`、`intervalMin`、`lastSyncAt`、`lastError`（`null` 或 `{code,message,at}`）、`syncState`/`state`（`idle|syncing|ready|error`）、`worksCount`、`createdAt`、`updatedAt`。
+
+**WorkItem 字段**：`source:"pixiv"`、`sourceId`、`title`、`author`、`authorId`、`pageCount`、`isR18`（别名 `r18`）、`xRestrict`、`illustType`、`workType`（`illust|manga|ugoira`）、`thumbUrl`/`thumbnail`/`previewUrl`（均为服务端代理路径 `/thumbs/<subId>/<sourceId>`；R-18 自动带 `?includeR18=1`，客户端在用户揭示封面之前不得请求）、`sourceUrl`、`tags`、`createTime`、`width`/`height`、`supported`/`unsupportedReason`（ugoira 或页面不完整为 `false`）、`workId`（`pixiv:<id>`）、`saveState`（`not_saved|queued|downloading|saved|failed`）、`saved`（已喜欢/已落盘唯一真值；`liked` 为别名）、`inLibrary`（当前 export/索引可见）、`progress`（`{done,total}` 或 `null`）、`error`（失败时 `{code,message}`）、`savedAt`。不返回内部 `pages`/上游图片 URL/任何凭证。
+
+**错误码速查**：`invalid_target`/`invalid_source`/`unsupported_source`/`invalid_name`/`invalid_interval`/`invalid_enabled`/`invalid_work_id`/`invalid_body`（400）；`already_subscribed`（409，带 `existingId`）；`user_not_found`（404）；`auth_required`（403，需配置 Pixiv 凭证或上游受限）；`rate_limited`（429）；`upstream_timeout`（504）；`upstream_error`/`upstream_bad_response`（502）；`work_not_found`（404）；`unsupported_work`/`too_many_pages`（400）；`no_library_root`/`library_root_missing`/`library_root_not_writable`/`work_dir_conflict`（409）；`save_queue_full`（429）；任务 `error.code`：`download_failed`（含 `causeCode`：`upstream_forbidden/upstream_not_found/invalid_image/download_too_large/...`）、`auth_required`、`disk_full`、`rate_limited`、`unsupported_work`、`work_dir_conflict`、`no_library_root` 等；`job_not_found`（404）。
+
+### R-18 / 版权与合规
+
+- **R-18 策略**：列表默认返回全部作品元数据，R-18 项带 `isR18:true` 标记；**不会自动保存/下载**。缩略图代理对 R-18 要求显式 `includeR18=1`（API 返回的 R-18 `thumbUrl` 已含该参数），WebUI 默认不加载 R-18 封面，用户点「显示封面」后才请求；`like` 只有在用户显式调用时才下载（受限内容若上游要求登录仍返回 `auth_required`，不绕过登录/付费墙）。
+- 仅用于个人、自担合规责任：请遵守 Pixiv 服务条款与作者版权/使用规约；不要公开再分发、商用或大规模抓取。保持默认限速（并发 2、最小间隔 150ms），NAS 出口繁忙时可调大 `PIXIV_MIN_INTERVAL_MS`/调小并发。
+- Pixiv 网页 AJAX 接口并非正式公开 API，可能变更或限流；失败会明确报错并保留已有缓存/已落盘作品。
+
+### 喜欢=落盘的落盘布局与策略
+
+- 目标目录 = 当前 Profile 的 **`roots[0]`**（第一个壁纸库）下 `works/pixiv_<illustId>/`；无 roots/目录不存在/不可写分别返回 `no_library_root`/`library_root_missing`/`library_root_not_writable`。只写 `works/pixiv_<数字id>/`（id 只允许数字，天然防 `..`/路径注入）。
+- 临时目录 `works/.tmp-pixiv_<id>-<jobId>/`（扫描器忽略 `.` 开头目录）→ 所有页下载并校验成功、写 `work.json` → 同文件系统 `rename` 成正式目录；任何失败都会清理临时目录，**不暴露半成品 Work**；成功后自动触发当前 profile 重扫，`/api/export`、`/api/wallpapers` 立即出现该 Work（无需重启）。
+- 原图优先 `original`；仅当 original 返回 403/404/410 时回退 `regular`（并在任务结果 `fallbacks` 与 `work.json.pages[].quality="regular"` 记录）；两者都失败 → 任务失败 `download_failed`，不降级为部分保存。每页校验 magic（JPEG/PNG/GIF/WebP/BMP/AVIF）、大小上限（默认 50MB）、页数上限（默认 200）；不支持的 ugoira/页面不完整作品标记 `supported:false` 并拒绝保存。
+- 已有同 id（当前索引已存在 `pixiv:<id>` Work 或目标目录已是合法同作品）→ 幂等 `alreadySaved`，不覆盖、不重新下载，同时补写喜欢记录；目标目录已存在但不是同一作品（缺/坏 `work.json` 或 id 不符）→ `409 work_dir_conflict`，不盲写覆盖用户已有文件。
+- 任务队列每 Profile 并发 1、最多排队 20；任务/进度保存在当前服务进程内存（重启后已落盘作品与喜欢记录仍在，未完成任务不恢复）。
+- `work.json` 样例（schema 1，与 `Wallpaper.FromWork`/scanner 兼容）：
+
+```json
+{
+  "schema": 1,
+  "id": "pixiv:2001",
+  "source": "pixiv",
+  "sourceId": "2001",
+  "title": "多页作品 A",
+  "author": "测试画师",
+  "authorId": "1001",
+  "sourceUrl": "https://www.pixiv.net/artworks/2001",
+  "cover": "p0.png",
+  "pageCount": 2,
+  "pages": [
+    { "page": 0, "file": "p0.png", "originalName": "2001_p0.png", "quality": "original" },
+    { "page": 1, "file": "p1.gif", "originalName": "2001_p1.gif", "quality": "original" }
+  ],
+  "missingPages": [],
+  "tags": ["壁纸", "原创"],
+  "createTime": "2025-01-04T15:00:00.000Z",
+  "xRestrict": 0,
+  "illustType": 0,
+  "state": "local",
+  "subscriptionId": "sub_xxxxxxxxxxxx",
+  "savedAt": "2026-12-23T...",
+  "createdAt": "2026-12-23T...",
+  "updatedAt": "2026-12-23T..."
+}
+```
+
+- 每 Profile 文件：`subscriptions.json`（订阅列表）、`preferences.json`（like 记录）、`subscription-works/<subId>.json`（作品缓存；含内部下载 URL，**API 不透出**）、`thumbs/<subId>__<sourceId>.bin` 与 `thumbs/avatar__<subId>.bin`（缩略图/头像缓存）。旧 R33a 的 `{schema:1, items:[]}` / 旧数组格式无需迁移，直接兼容。
 
 ## 作品（Work）
 
@@ -267,11 +373,12 @@ Base `/api`，响应 `application/json; charset=utf-8`；错误统一 `{"error":
 
 ## WebUI
 
-- 顶栏：搜索（防抖 + 回车）、类型筛选、壁纸库筛选、重新扫描、设置、播放列表。
+- 顶栏：搜索（防抖 + 回车）、类型筛选、壁纸库筛选、重新扫描、设置、播放列表、**订阅**（Pixiv 用户订阅页）。
 - 壁纸网格：懒加载缩略图；缩略图用「底层模糊 + 上层 contain」两层（图片与视频封面共用），
   竖图/宽图不会被裁切；视频有封面时显示封面，否则显示播放占位；点卡片开灯箱或 `<video>` 播放。
 - 多选：卡片右上角复选框，底部浮出操作条，可加入已有播放列表或「新建并加入」。
 - 播放列表：新建、重命名、删除、成员上移/下移/移除、播放时长（`mm:ss`）与随机播放开关。
+- 订阅页：输入 Pixiv 用户 ID 或主页链接（可选备注）添加订阅；左侧订阅列表（头像/显示名/备注/启用开关/删除确认/最近同步或错误）；右侧作品网格（缩略图、×N 页数、R-18 标记与默认锁定封面「显示封面」、作者/标签、喜欢按钮状态：喜欢该作品 → 保存中/下载中进度 → ✓ 已喜欢·已落盘 / 重试保存）；「隐藏 R-18」「刷新作品」「加载更多」；保存成功自动刷新壁纸库计数，可切回「壁纸」立即看到新 Work。R-18 封面默认不加载，揭示才请求；缩略图/头像只走服务端代理。
 - 全部操作走 API，成功后只刷新对应区域，不整页刷新。
 
 ## 安全说明
@@ -283,6 +390,7 @@ Base `/api`，响应 `application/json; charset=utf-8`；错误统一 `{"error":
 - WebUI 的 token 存于浏览器 `localStorage`；媒体 URL 用 `?token=`，注意访问日志/浏览器历史，务必 HTTPS 且限制日志权限。
 - `/files/*` 的双重防护：先按段拒绝 `..`、编码过的 `/`、空段，再 `path.resolve` + `realpath`
   校验最终路径仍在 root 内（含符号链接逃逸）。
+- Pixiv 凭证只存服务端 env/`DATA_DIR/pixiv-credentials.json`（建议 `0600`）；API 不返回 Cookie/上游图片 URL，日志不打印凭证；`/thumbs`、`/avatars` 仅代抓并缓存图片，R-18 需显式参数。Pixiv 抓取由服务端发起（需出网），浏览器/客户端不直连 Pixiv。
 - 请求体上限 1MB（超出 413）；未知路由与未知 API 一律 404 JSON。
 - WebUI 静态资源（`/`、`/app.js`、`/style.css`）不鉴权，页面本身不含壁纸数据；
   数据请求由 `app.js` 从 `localStorage` 读 token 后带 Bearer 头。
@@ -315,4 +423,5 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8686/                        
 - **壁纸索引不落盘**：进程重启后靠启动扫描重建（几千文件约 1 秒内）。
 - **播放列表不校验成员存在性**：允许先加后扫描；`expand=items` 会跳过失效成员。
 - **无 HTTPS、无 CORS**：客户端是 WPF（非浏览器），WebUI 同源，v1 不涉及。
+- **Pixiv 订阅 MVP 限制**：仅 `pixiv` 一个来源；仅按数字用户 ID/主页 URL 订阅（不按用户名搜索）；只读公开 AJAX 接口（非官方 API，可能变更/限流/需登录）；不保存 ugoira 动图、不做 Pixiv 站内 like、不做批量/取消下载、不做定时自动同步（仅手动 sync 与缓存 TTL 惰性刷新）；保存任务在内存中、重启不恢复未完成任务；同一作品不能跨来源去重（仅同 `pixiv:<id>` 幂等）；无断点续传；原图→regular 回退仅针对 403/404/410。自动化测试仅针对本地 mock，未访问真实 Pixiv/真实登录/真实 NAS。
 - Windows 客户端与设计文档见主仓库：https://github.com/GiantappMan/livewallpaper

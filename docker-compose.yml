@@ -23,6 +23,9 @@ services:
       # 访问令牌（可选；留空=不鉴权）。⚠ 当前 Windows 客户端不发送 Authorization：
       # 启用后客户端会收到 401、无法使用；只给浏览器/WebUI 用时再在 .env 里设 AUTH_TOKEN（见 README「部署要点」）。
       AUTH_TOKEN: "${AUTH_TOKEN:-}"
+      # Pixiv 用户订阅（可选）：公开作品匿名可读；受限/R-18 可能需要登录。
+      # Cookie 只留在服务端（.env 或数据卷 /data/pixiv-credentials.json，chmod 600），不写日志/响应/镜像。
+      PIXIV_COOKIE: "${PIXIV_COOKIE:-}"
       # 可选：ffmpeg 不在默认 PATH 时指定
       # FFMPEG_PATH: /usr/bin/ffmpeg
     volumes:
