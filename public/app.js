@@ -224,6 +224,8 @@ async function apiFetch(path, { method = 'GET', body, _fallback = false } = {}) 
     const err = new Error(payload && payload.error ? payload.error.message : `请求失败：HTTP ${res.status}`);
     err.status = res.status;
     err.code = payload && payload.error ? payload.error.code : '';
+    err.details = payload && payload.error ? payload.error : null;
+    err.existingId = payload && payload.error ? payload.error.existingId : undefined;
     if (err.code === 'profile_not_found' && !omitProfile && !_fallback && state.profile !== 'default') {
       await fallbackToDefaultProfile();
       return apiFetch(path, { method, body, _fallback: true });
@@ -302,6 +304,10 @@ async function reloadAllData() {
   await loadHealth();
   await loadWallpapers();
   await loadPlaylists();
+  // Pixiv 订阅列表（subscriptions.js；加载失败不阻塞主库）
+  if (typeof loadSubscriptions === 'function') {
+    try { await loadSubscriptions(); } catch (err) { reportError(err); }
+  }
 }
 
 // ---------------------------------------------------------------- Profile（R33b）
@@ -362,6 +368,7 @@ function clearProfileUiState() {
     const dialog = $(id);
     if (dialog && dialog.open) dialog.close();
   }
+  if (typeof resetSubscriptionsUi === 'function') resetSubscriptionsUi();
 }
 
 /** 切换当前 Profile（只影响本浏览器；先清旧数据，再加载新 Profile） */
@@ -1087,8 +1094,13 @@ function showView(view) {
   state.view = view;
   $('view-wallpapers').hidden = view !== 'wallpapers';
   $('view-playlists').hidden = view !== 'playlists';
+  if ($('view-subscriptions')) $('view-subscriptions').hidden = view !== 'subscriptions';
   $('btn-playlists').classList.toggle('btn-primary', view === 'playlists');
   $('btn-playlists').setAttribute('aria-pressed', view === 'playlists' ? 'true' : 'false');
+  if ($('btn-subscriptions')) {
+    $('btn-subscriptions').classList.toggle('btn-primary', view === 'subscriptions');
+    $('btn-subscriptions').setAttribute('aria-pressed', view === 'subscriptions' ? 'true' : 'false');
+  }
   if (view === 'wallpapers') hideHint();
 }
 

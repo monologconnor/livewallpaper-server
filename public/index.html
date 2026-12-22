@@ -51,6 +51,9 @@
       <button id="btn-playlists" class="btn btn-primary" type="button">
         播放列表 <span id="playlist-count" class="pill">0</span>
       </button>
+      <button id="btn-subscriptions" class="btn" type="button" title="Pixiv 用户订阅源（仅本地落盘保存）">
+        订阅 <span id="subscription-count" class="pill">0</span>
+      </button>
     </div>
   </header>
 
@@ -77,6 +80,30 @@
 
       <div id="playlist-detail" class="pl-detail">
         <p class="empty">选择左侧的播放列表，或新建一个。</p>
+      </div>
+    </section>
+
+    <!-- Pixiv 订阅源（R33a 预埋升级）：添加/浏览用户作品，喜欢=保存到当前 Profile 壁纸库 -->
+    <section id="view-subscriptions" class="view view-subscriptions" aria-label="订阅源" hidden>
+      <aside class="sub-side">
+        <div class="sub-side-head">
+          <h2>订阅源</h2>
+          <span id="sub-count-label" class="sub-count">0 个订阅</span>
+        </div>
+        <p class="sub-desc">订阅 Pixiv 用户的作品；点「喜欢该作品」会把作品保存到当前 Profile 的壁纸库。喜欢仅本地落盘，不写 Pixiv 收藏。</p>
+        <form id="form-sub-add" class="sub-add" novalidate>
+          <label class="sub-label" for="sub-target">添加 Pixiv 用户订阅</label>
+          <input id="sub-target" type="text" placeholder="Pixiv 用户 ID 或主页链接" autocomplete="off" spellcheck="false" aria-label="Pixiv 用户 ID 或主页链接">
+          <input id="sub-note" type="text" placeholder="备注名（可选，≤40 字）" maxlength="40" autocomplete="off" aria-label="备注名（可选）">
+          <button id="btn-sub-add" type="submit" class="btn btn-primary">添加订阅</button>
+          <p id="sub-add-error" class="form-error" role="alert" hidden></p>
+        </form>
+        <ul id="sub-ul" class="sub-ul" aria-label="订阅列表"></ul>
+        <p id="sub-empty" class="empty small" hidden>还没有订阅源，添加一个 Pixiv 用户开始浏览。</p>
+      </aside>
+      <div id="sub-main" class="sub-main">
+        <p id="sub-works-empty" class="empty">添加并选择一个 Pixiv 用户订阅后，在这里浏览作品。</p>
+        <div id="sub-detail" class="sub-detail" hidden></div>
       </div>
     </section>
   </main>
@@ -188,5 +215,6 @@
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
   <script src="/app.js" defer></script>
+  <script src="/subscriptions.js" defer></script>
 </body>
 </html>
