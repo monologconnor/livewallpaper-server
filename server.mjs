@@ -22,6 +22,8 @@ import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
 import { ProfileRegistry, resolveProfileRequest, DEFAULT_PROFILE_ID } from './lib/profiles.mjs';
+import { createPixivAdapter } from './lib/sources/pixiv.mjs';
+import { registerSource } from './lib/sources/registry.mjs';
 import { Api, VERSION } from './lib/api.mjs';
 import { HttpError, forbidden, notFound, unauthorized } from './lib/errors.mjs';
 
@@ -65,6 +67,7 @@ const STATIC_WHITELIST = new Map([
   ['/', 'index.html'],
   ['/index.html', 'index.html'],
   ['/app.js', 'app.js'],
+  ['/subscriptions.js', 'subscriptions.js'],
   ['/style.css', 'style.css'],
 ]);
 
@@ -334,6 +337,59 @@ async function serveCover(req, res, pathname, profileId) {
   await pipeline(fs.createReadStream(file), res);
 }
 
+/**
+ * 处理 `GET /thumbs/:subscriptionId/:sourceId`：Pixiv 订阅作品缩略图的服务端代理/缓存。
+ * 浏览器 `<img>` 带不了 Authorization，所以和 `/files`、`/covers` 一样允许 `?token=`；
+ * R-18 缩略图必须显式 `?includeR18=1` 或请求头 `X-Include-R18: 1`（API 返回的 R-18 thumbUrl 已带该参数），
+ * 不会向客户端泄露 Pixiv Cookie 或上游地址。
+ */
+async function serveSubscriptionThumb(req, res, pathname, profileId, searchParams) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    throw new HttpError(405, 'method_not_allowed', '只支持 GET/HEAD');
+  }
+  if (!pathname.startsWith('/thumbs/')) throw notFound('not_found', '缺少缩略图路径');
+  const raw = pathname.slice('/thumbs/'.length);
+  const parts = raw.split('/').map(decodeSegment);
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    throw notFound('not_found', '缩略图路径格式应为 /thumbs/<subscriptionId>/<sourceId>');
+  }
+  const flag = (value) => ['1', 'true', 'yes'].includes(String(value || '').trim().toLowerCase());
+  const includeR18 = flag(searchParams.get('includeR18')) || flag(req.headers['x-include-r18']);
+  const thumb = await api.getSubscriptionThumbnail(profileId, parts[0], parts[1], { includeR18 });
+  res.writeHead(200, {
+    'Content-Type': thumb.contentType,
+    'Content-Length': thumb.buffer.length,
+    'Cache-Control': 'private, max-age=3600',
+  });
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  res.end(thumb.buffer);
+}
+
+/** 处理 `GET /avatars/:subscriptionId`：订阅用户头像的服务端代理/缓存（鉴权/Profile 规则同 /thumbs） */
+async function serveSubscriptionAvatar(req, res, pathname, profileId) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    throw new HttpError(405, 'method_not_allowed', '只支持 GET/HEAD');
+  }
+  if (!pathname.startsWith('/avatars/')) throw notFound('not_found', '缺少头像路径');
+  const raw = pathname.slice('/avatars/'.length);
+  const parts = raw.split('/').map(decodeSegment);
+  if (parts.length !== 1 || !parts[0]) throw notFound('not_found', '头像路径格式应为 /avatars/<subscriptionId>');
+  const avatar = await api.getSubscriptionAvatar(profileId, parts[0]);
+  res.writeHead(200, {
+    'Content-Type': avatar.contentType,
+    'Content-Length': avatar.buffer.length,
+    'Cache-Control': 'private, max-age=3600',
+  });
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  res.end(avatar.buffer);
+}
+
 /** 处理 `/` 与 WebUI 静态资源（白名单，其余 404 JSON） */
 async function serveStatic(req, res, pathname) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -365,7 +421,11 @@ async function serveStatic(req, res, pathname) {
 const registry = new ProfileRegistry({ dataDir: DATA_DIR });
 await registry.init();
 
-const api = new Api({ registry });
+// 来源适配器：Pixiv 用户订阅（注册表从 R33a 空表升级为含 pixiv；可用 PIXIV_BASE_URL 指向本地 mock 测试）
+const pixivAdapter = createPixivAdapter({ dataDir: DATA_DIR });
+registerSource(pixivAdapter);
+
+const api = new Api({ registry, pixivAdapter });
 console.log(`[nas-server] v${VERSION} 数据目录=${DATA_DIR}`);
 
 // 启动先加载 default 并扫一次：让 /api/health 的 wallpaperCount 立刻准确，也让首个页面请求有数据
@@ -395,6 +455,8 @@ const server = http.createServer(async (req, res) => {
     const isApi = pathname === '/api' || pathname.startsWith('/api/');
     const isFiles = pathname === '/files' || pathname.startsWith('/files/');
     const isCovers = pathname === '/covers' || pathname.startsWith('/covers/');
+    const isThumbs = pathname === '/thumbs' || pathname.startsWith('/thumbs/');
+    const isAvatars = pathname === '/avatars' || pathname.startsWith('/avatars/');
 
     if (isApi) {
       checkAuth(req, url, { allowQueryToken: false });
@@ -405,7 +467,7 @@ const server = http.createServer(async (req, res) => {
         ? null
         : resolveProfileRequest({ header: headerProfile(req), query: url.searchParams.get('profile') });
       const body = await readJsonBody(req);
-      const result = await api.handle(req.method, apiPath, url.searchParams, body, profileId || DEFAULT_PROFILE_ID);
+      const result = await api.handle(req.method, apiPath, url.searchParams, body, profileId || DEFAULT_PROFILE_ID, req.headers);
       status = result.status;
       sendJson(res, result.status, result.payload);
       return;
@@ -428,6 +490,24 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // Pixiv 订阅缩略图代理（/thumbs/<subId>/<sourceId>）：鉴权/Profile 处理与 /covers 相同
+    if (isThumbs) {
+      checkAuth(req, url, { allowQueryToken: true });
+      profileId = resolveProfileRequest({ header: headerProfile(req), query: url.searchParams.get('profile') });
+      await serveSubscriptionThumb(req, res, pathname, profileId, url.searchParams);
+      status = res.statusCode;
+      return;
+    }
+
+    // Pixiv 订阅头像代理（/avatars/<subId>）
+    if (isAvatars) {
+      checkAuth(req, url, { allowQueryToken: true });
+      profileId = resolveProfileRequest({ header: headerProfile(req), query: url.searchParams.get('profile') });
+      await serveSubscriptionAvatar(req, res, pathname, profileId);
+      status = res.statusCode;
+      return;
+    }
+
     // WebUI 与静态资源不鉴权（页面本身不含数据，数据请求会带 token）
     await serveStatic(req, res, pathname);
     status = res.statusCode;
@@ -445,11 +525,15 @@ const server = http.createServer(async (req, res) => {
     const headers = {};
     if (isKnown && err.closeConnection) headers.Connection = 'close';
     if (status === 401) headers['WWW-Authenticate'] = 'Bearer';
+    // 可选的结构化细节（如 already_subscribed 的 existingId）同时放 error 内与顶层，方便不同客户端解析
+    const details = isKnown && err.details && typeof err.details === 'object' && !Array.isArray(err.details) ? err.details : null;
     sendJson(res, status, {
       error: {
         code: isKnown ? err.code : 'internal_error',
         message: isKnown ? err.message : '服务器内部错误',
+        ...(details || {}),
       },
+      ...(details || {}),
     }, headers);
   } finally {
     logRequest(req, status, startedAt, profileId);
