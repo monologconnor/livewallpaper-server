@@ -1,9 +1,12 @@
-# 构建上下文里不需要的内容：防止把本机数据/测试产物打进镜像。
+# 构建上下文里不需要的内容：防止把本机数据/密钥/测试产物打进镜像。
 # 注意：server.mjs、lib/、public/ 必须保留。
 data/
 node_modules/
 *.log
+.env
+.env.*
 .git/
+.github/
 .gitignore
 .dockerignore
 Dockerfile

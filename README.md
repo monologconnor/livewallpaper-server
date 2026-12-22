@@ -10,16 +10,20 @@ Windows 客户端与设计文档在主仓库：https://github.com/GiantappMan/li
 livewallpaper-server/
 ├── server.mjs          HTTP 服务：路由、/api 网关、/files 文件流、/covers 封面、WebUI 静态托管
 ├── lib/
-│   ├── api.mjs         /api/* 处理函数（健康检查、扫描、壁纸、播放列表、导出）
+│   ├── api.mjs         /api/* 处理函数（健康检查、扫描、壁纸、播放列表、导出、Profile、订阅占位）
+│   ├── profiles.mjs    Profile 注册表、默认迁移、X-Profile / ?profile 解析
+│   ├── feed-store.mjs  订阅占位存储（sources/subscriptions/candidates/preferences，只读预埋）
+│   ├── sources/registry.mjs  来源适配器注册表（R33a 预埋，当前为空）
 │   ├── covers.mjs      视频封面：ffmpeg 截帧、串行队列、.part 原子写、失败重试
-│   ├── scanner.mjs     递归扫描器：类型识别、稳定 id、忽略目录、上限截断
+│   ├── scanner.mjs     递归扫描器：类型识别、稳定 id、忽略目录、上限截断、Work（work.json）
 │   ├── store.mjs       config.json / playlists.json 读写（原子写 + 损坏自动备份重建）
 │   └── errors.mjs      统一 HttpError（转 JSON 错误体）
 ├── public/
 │   ├── index.html      WebUI 骨架
-│   ├── app.js          WebUI 交互（原生 JS，无构建）
+│   ├── app.js          WebUI 交互（原生 JS，无构建；含 Profile 选择器/管理）
 │   └── style.css       深色主题样式
-├── data/               运行时数据（config.json、playlists.json、covers/），不入库
+├── data/               运行时数据，不入库：profiles.json、profiles/<id>/{config,playlists,占位,covers}、
+│                       config.json（全局 server 段）、config.legacy.json（迁移备份）
 ├── scripts/            build-image.sh / build-image.ps1：镜像构建脚本（支持多架构）
 ├── Dockerfile          通用镜像：node:22-alpine + ffmpeg + tzdata，多架构
 ├── .dockerignore       构建上下文排除 data/、node_modules 等
@@ -33,7 +37,8 @@ livewallpaper-server/
 - 选择：`X-Profile` 请求头首选（WebUI 自动带），媒体/封面 URL 用 `?profile=`；都缺省为 `default`；冲突 400、非法 400、未知 404。
 - API：`/api/profiles` CRUD（default 不可删、名称唯一、上限 64）；health/scan/wallpapers/playlists/export/files/covers 全部带 profile 上下文；WebUI 顶栏 Profile 选择器与管理对话框。
 - 每 profile 独立索引/扫描队列/封面队列/播放列表/占位订阅存储；启动只扫描 default，其余惰性加载。
-- 回退：停服后 `copy config.legacy.json config.json`（旧 playlists/covers 保留）。
+- 回退到**旧版 v1 服务端**：停服后把 `config.legacy.json` 复制回 `config.json`（旧 `playlists.json`/`covers/` 一直保留在原处），再启动旧镜像。当前版本下仅改 `config.json` 不会切回单 profile 布局。
+- 升级/迁移要点见下文「NAS 首次部署与升级清单」。
 
 ## 克隆
 
@@ -60,9 +65,11 @@ node server.mjs
 ### 视频封面
 
 - 启动扫描与每次 `POST /api/scan` 之后，服务端把「视频且还没有封面」的条目丢进后台队列，
-  用 `ffmpeg -ss 1 -i <文件> -frames:v 1 -vf scale=640:-2` 截一帧，存成 `data/covers/<壁纸id>.jpg`。
+  用 `ffmpeg -ss 1 -i <文件> -frames:v 1 -vf scale=640:-2` 截一帧，存成
+  `DATA_DIR/profiles/<profileId>/covers/<壁纸id>.jpg`（默认 profile 即 `data/profiles/default/covers/<id>.jpg`）。
 - 队列**并发 1** 串行执行，不阻塞 `/api`；首页先显示播放占位，封面生成完刷新即可看到。
 - 先写 `<id>.part.jpg` 再 rename，避免客户端读到半截 JPEG；已存在且 >1KB 的封面直接跳过。
+- 旧版 v1 的 `data/covers/` 只在首次迁移时尽力复制到 `profiles/default/covers/` 并原样保留作回退；当前版本不再读写它。
 - 失败会换 `-ss 0` 重试一次（兼顾时长 <1s 的视频），仍失败只打 WARN 并跳过该文件。
 
 ### 环境变量
@@ -72,7 +79,7 @@ node server.mjs
 | `PORT` | `8686` | 监听端口 |
 | `HOST` | `0.0.0.0` | 监听地址 |
 | `DATA_DIR` | `./data` | 配置、播放列表与封面缓存所在目录 |
-| `AUTH_TOKEN` | 空（不鉴权） | 设置后 `/api`、`/files`、`/covers` 需要 `Authorization: Bearer <token>` |
+| `AUTH_TOKEN` | 空（不鉴权） | 设置后 `/api`、`/files`、`/covers` 需要 `Authorization: Bearer <token>`。**启用后当前 Windows 客户端会 401**，详见「部署要点」 |
 | `FFMPEG_PATH` | `ffmpeg` | ffmpeg 可执行文件路径（不在 PATH 里时指定） |
 | `TZ` | `UTC`（镜像内） | 时区（镜像已装 tzdata），如 `Asia/Shanghai`；影响日志/时间显示 |
 
@@ -102,8 +109,9 @@ docker run -d --name livewallpaper-server \
 
 ```bash
 cd livewallpaper-server
-# 先把 docker-compose.yml 里的 WALLPAPER_DIR（或同目录 .env）指向壁纸目录
+cp .env.example .env        # 编辑 .env：WALLPAPER_DIR 必填；HOST_PORT / TZ 可选
 docker compose up -d --build
+docker compose ps           # 应显示 healthy
 docker compose logs -f
 ```
 
@@ -127,21 +135,78 @@ powershell -File scripts\build-image.ps1 -Multi -Push                    # Windo
 `.github/workflows/nas-image.yml` 会构建多架构镜像并推到
 `ghcr.io/<owner>/livewallpaper-server:1.0.0` 与 `:latest`。需要仓库 Actions 写包权限。
 
+### NAS 首次部署与升级清单
+
+1. 安装 Docker（群晖 Container Manager / 威联通 Container Station / unRAID / TrueNAS / 普通 Linux 均可）并能运行 `docker compose`。
+2. 在 NAS 上准备两个目录：数据目录（必须可写，例如 `/volume1/docker/livewallpaper/data`）、
+   壁纸目录（只读挂载，例如 `/volume1/wallpapers`）。
+3. `cp .env.example .env`，把 `WALLPAPER_DIR` 改成壁纸目录的**宿主机绝对路径**；按需改 `HOST_PORT`、`TZ`。
+   `.env` 已被 `.gitignore` / `.dockerignore` 排除，不会入库也不会进镜像。
+4. 在仓库目录执行 `docker compose up -d --build`（首次构建需拉取 `node:22-alpine`、`ffmpeg`、`tzdata`，NAS 需能访问 Docker Hub；
+   离线环境可先在别的机器 `docker build` 再 `docker save` / `docker load`）。`docker compose ps` 应显示 `healthy`。
+5. 浏览器打开 `http://<NAS-IP>:<HOST_PORT>`（默认 8686）。**没有默认 admin 账号/密码，也没有登录页**；
+   不设 `AUTH_TOKEN` 时任何能访问该端口的人都能看图和改播放列表/配置。首次启动自动创建默认 profile 与数据文件。
+6. 默认 profile 的壁纸库是容器内 `/wallpapers`（对应 `.env` 的 `WALLPAPER_DIR`）。要加别的库：
+   先在 compose `volumes` 里加只读挂载（如 `- /volume1/other:/media:ro`），再到 WebUI「设置 → 当前 Profile → 壁纸库」填 `/media`。
+7. 备份整个 `data/` 目录即可；升级时换镜像 tag 重启，`data/` 与壁纸卷保留。
+8. **从旧版 v1 升级**：先停服并备份 `data/`，再用新镜像启动。首次启动自动迁移：旧 `config.json` 原样备份为
+   `config.legacy.json`，旧 roots/scan、`playlists.json`、`covers/` 迁入 `profiles/default/`；旧 `playlists.json` 与
+   `covers/` 原样保留不删，并写 `.migration-profile-v1.json` 标记。迁移后 `data/config.json` 只剩全局 `server` 段。
+   回退到旧版 v1 服务端：停服，把 `config.legacy.json` 复制回 `config.json`，再启动旧镜像（旧 playlists/covers 一直在原处）。
+9. 建议：端口只在内网/可信网段开放；不要直接把 8686 做公网端口映射（见下方「反向代理 / HTTPS / 大文件」与「安全说明」）。
+
 ### 部署要点
 
 - 容器内默认壁纸库 `/wallpapers`（只读挂载）、数据目录 `/data`（必须可写：配置、播放列表、视频封面）。
 - 不挂 `/wallpapers` 也能起，只是壁纸为 0；进 WebUI「设置」把壁纸库路径改成容器内可见的目录
   （如 `/media` 并挂载过去）即可，支持多个 root。
-- 宿主机端口可任意改（`-p 9000:8686`）；`PORT` 只改容器内监听端口。
+- 宿主机端口可任意改（`-p 9000:8686` 或 `.env` 的 `HOST_PORT=9000`）；`PORT` 只改容器内监听端口。
 - 容器以 root 运行，便于直接写 NAS 常见的 bind mount；要降权可加 `--user 1000:1000` 并保证 `/data` 可写。
-- 壁纸卷建议 `:ro`：服务端从不写壁纸目录，封面只写 `DATA_DIR/covers/`。
-- 备份 `/data` 卷即可；升级换镜像 tag 重启，`/data` 与壁纸卷保留。
-- 公网访问：设置 `AUTH_TOKEN` 并用 Caddy/Nginx 套 HTTPS，不要把 8686 直接暴露公网。
-  注意：Windows 客户端当前尚未发送 `Authorization` 头，启用 `AUTH_TOKEN` 主要保护浏览器/WebUI；
-  客户端接入建议放在可信局域网（或反向代理层加鉴权），客户端 token 支持后续补。
+- 壁纸卷建议 `:ro`：服务端从不写壁纸目录，封面只写 `DATA_DIR/profiles/<id>/covers/`。
 - 群晖/威联通：在 Container Manager / Docker 里导入 compose 或使用同样的 `docker run` 参数，
-  挂载路径换成 NAS 实际共享路径。
-- Kubernetes：`/data` 挂 PVC、壁纸用只读 hostPath/NFS；存活探针用 `GET /api/health`。
+  挂载路径换成 NAS 实际共享路径。Kubernetes：`/data` 挂 PVC、壁纸用只读 hostPath/NFS；存活探针用 `GET /api/health`。
+- **鉴权现状（重要）**：当前 Windows 客户端只发送 `X-Profile`，**不发送 `Authorization` 或任何 token**。
+  启用 `AUTH_TOKEN` 后客户端对 `/api`、`/files`、`/covers` 的请求会全部返回 401，无法连接（`/api` 只认 Bearer；
+  `/files`、`/covers` 的 `?token=` 只方便浏览器 `<img>`/`<video>`，客户端不会带）。
+  因此：只给浏览器/WebUI 或脚本访问时再启用；需要 Windows 客户端直连的可信局域网部署请保持 `AUTH_TOKEN` 为空，
+  并把端口限制在可信网段；不要给 8686 做公网映射。客户端 token 支持是后续项。
+- 公网/外网访问优先用 VPN / Tailscale / WireGuard 等私网接入；若必须用 HTTPS 反代，见下节，并注意反代层的登录
+  同样会挡住当前不带凭据的 Windows 客户端（只适合浏览器/WebUI 场景）。WebUI 的 token 存在浏览器 `localStorage`，
+  预览/封面 URL 会带 `?token=`（可能进入反代访问日志/浏览器历史），务必 HTTPS 并限制日志访问。
+
+### 反向代理 / HTTPS / 大文件（可选）
+
+视频与图片走 `/files` 原文件流（支持 `Range`）；大文件/视频拖动时不要经过会整段缓存的代理。
+
+Caddy（自动 HTTPS）：
+
+```caddyfile
+wallpaper.example.com {
+  reverse_proxy 127.0.0.1:8686 {
+    flush_interval -1
+  }
+}
+```
+
+Nginx（需已有证书，注意保留 `Range`、关闭响应缓冲、放宽超时）：
+
+```nginx
+location / {
+  proxy_pass http://127.0.0.1:8686;
+  proxy_http_version 1.1;
+  proxy_set_header Host $host;
+  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+  proxy_set_header X-Forwarded-Proto $scheme;
+  proxy_set_header Range $http_range;
+  proxy_set_header If-Range $http_if_range;
+  proxy_buffering off;        # 视频拖动/大文件边读边发
+  proxy_read_timeout 3600s;   # 慢速下载大文件
+  client_max_body_size 2m;    # API 请求体上限 1MB
+}
+```
+
+反代就绪后让 8686 只监听回环/内网（如 compose 端口写成 `127.0.0.1:${HOST_PORT:-8686}:8686`，仅本机反代访问），
+或在 NAS 防火墙限制来源；公网不要直接暴露 8686。
 
 ## REST API（v1）
 
@@ -149,19 +214,24 @@ Base `/api`，响应 `application/json; charset=utf-8`；错误统一 `{"error":
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/health` | `{ok, version, time, roots, wallpaperCount, playlistCount}` |
-| GET | `/api/config` | 读配置 |
-| PUT | `/api/config` | 改配置，顶层按 key 合并（只传 `roots` 即可），改 `roots` 后自动重扫 |
-| POST | `/api/scan` | 全量重扫：`{scanned, added, removed, durationMs, truncated}` |
-| GET | `/api/wallpapers` | 列表，支持 `q`、`type`、`root`、`page`、`size`（size 上限 200） |
+| GET | `/api/health` | `{ok, version, time, roots, wallpaperCount, playlistCount, profile}`（当前 profile 上下文） |
+| GET | `/api/config` | 读配置（`server` 全局；`roots`/`scan` 属于当前 profile） |
+| PUT | `/api/config` | 改配置，顶层按 key 合并（只传 `roots` 即可），改 `roots` 后自动重扫所选 profile |
+| POST | `/api/scan` | 重扫所选 profile：`{scanned, added, removed, durationMs, truncated, profile}` |
+| GET | `/api/wallpapers` | 列表，支持 `q`、`type`（Img/Video/AnimatedImg/Work）、`root`、`page`、`size`（size 上限 200） |
 | GET | `/api/wallpapers/:id` | 单条 |
 | GET | `/api/playlists` | 全部播放列表 |
-| POST | `/api/playlists` | 新建 `{name, items?}` |
-| GET | `/api/playlists/:id` | 单条，`?expand=items` 时 `items` 为 Wallpaper 对象 |
-| PATCH | `/api/playlists/:id` | 改名/设置 `{name?, settings?}` |
+| POST | `/api/playlists` | 新建 `{name, items?}` → 201 |
+| GET | `/api/playlists/:id` | 单条，`?expand=items` 时 `items` 为 Wallpaper 对象（失效成员跳过并给 `missingCount`） |
+| PATCH | `/api/playlists/:id` | 改名/设置 `{name?, settings?}`；`settings` 为 partial：只传 `duration` 或 `shuffle` 不会冲掉另一个 |
 | PUT | `/api/playlists/:id/items` | 覆盖成员与顺序 `{items:[id]}` |
-| DELETE | `/api/playlists/:id` | 删除 |
-| GET | `/api/export` | 客户端全量同步快照 `{version, serverTime, wallpapers, playlists}` |
+| DELETE | `/api/playlists/:id` | 删除 → `{ok:true}` |
+| GET | `/api/export` | 客户端全量同步快照 `{version, serverTime, wallpapers, playlists, profile}` |
+| GET / POST | `/api/profiles` | Profile 列表 / 新建 `{name, roots?, scan?}` → 201（不使用 profile 上下文） |
+| GET / PATCH / DELETE | `/api/profiles/:id` | 单条 / 改名 `{name}` / 删除（default 不可删，删除只删服务端数据不碰壁纸库） |
+| GET | `/api/sources` | 只读：空来源适配器注册表 + configured（R33a 占位） |
+| GET | `/api/subscriptions`、`/api/subscriptions/:id` | 只读占位（当前恒空） |
+| GET | `/api/candidates`、`/api/preferences` | 只读占位（当前恒空）；以上占位接口的写操作返回 501 `not_implemented` |
 | GET | `/files/:rootId/*` | 文件流（HTTP 模式与 WebUI 预览），支持 Range，防目录穿越 |
 | GET | `/covers/:id` | 视频封面 JPEG（`id` 为 16 位 hex），404 JSON 表示还没生成 |
 | GET | `/` | WebUI |
@@ -174,7 +244,8 @@ Base `/api`，响应 `application/json; charset=utf-8`；错误统一 `{"error":
 - `expand=items` 时若成员在当前索引里找不到，会被跳过，并额外返回 `missingCount`。
   （播放列表原始 `items` 里的失效 id 不会被静默删除，`PUT /items` 才会真正覆盖。）
 - 扫描上限由 `scan.maxFiles` 控制（默认 20000），超出时 `truncated=true` 并跳过剩余文件。
-- `/files` 与 `/covers` 都支持 `?token=` 传参（浏览器 `<img>` 无法加 header），外网部署请用 HTTPS 反代。
+- 除 `/api/profiles*` 外，所有 `/api/*`、`/files/*`、`/covers/*` 都属于 `X-Profile` 请求头（首选）或 `?profile=` 指定的 profile，缺省为 `default`；两者冲突 400 `profile_conflict`、非法 400 `invalid_profile`、未知 404 `profile_not_found`。`/files`、`/covers` 没有 header 能力，需在 URL 带 `?profile=<id>`。
+- `/files` 与 `/covers` 的 `?token=` 只用于浏览器媒体元素；`/api/*` 只接受 `Authorization: Bearer`。当前 Windows 客户端不发送 token，启用 `AUTH_TOKEN` 前请读「部署要点」。
 
 ## 订阅预埋（R33a）
 
@@ -182,6 +253,7 @@ Base `/api`，响应 `application/json; charset=utf-8`；错误统一 `{"error":
 - 只读占位 API：`/api/sources`、`/api/subscriptions`、`/api/candidates`、`/api/preferences`；写操作返回 `501 not_implemented`。
 - 空 sources 适配器注册表（`lib/sources/registry.mjs`）；占位存储（`lib/feed-store.mjs`，per-profile 路径预留）。
 - 不做抓取/下载/质检/推荐/订阅 UI。
+- **现状（R33a 仅预埋）**：没有任何真实来源适配器（Pixiv 等均未注册），也不支持添加订阅、浏览订阅、喜欢/收藏落盘或下载任务；所有写接口返回 501。后续接入 Pixiv 订阅源需要新增：真实 source adapter（list/fetch）、可写订阅/候选/偏好存储、任务队列与凭证安全存储、下载落地 Work 目录与去重/限速策略。
 
 ## 作品（Work）
 
@@ -204,9 +276,11 @@ Base `/api`，响应 `application/json; charset=utf-8`；错误统一 `{"error":
 
 ## 安全说明
 
-- 局域网默认无鉴权，**等同把壁纸库文件暴露给同网段所有人**。
-- 要放到公网/不可信网络：必须设置 `AUTH_TOKEN`，并建议套 HTTPS 反向代理（Caddy/Nginx），
-  不要把 8686 直接映射到公网。
+- 局域网默认无鉴权，**等同把壁纸库文件暴露给同网段所有人**（能访问端口即可看/下载壁纸文件、改配置与播放列表）。
+- 要放到公网/不可信网络：不要直接映射 8686。优先 VPN/Tailscale；否则必须套 HTTPS 反向代理（Caddy/Nginx）并限制来源。
+  设置 `AUTH_TOKEN` 可以保护 `/api`、`/files`、`/covers`，但**当前 Windows 客户端不发送 token，启用后会 401**（仅浏览器/WebUI 可用）；
+  客户端 token 支持是后续项，可信局域网直连客户端时可保持 `AUTH_TOKEN` 为空并用防火墙/VLAN 隔离。
+- WebUI 的 token 存于浏览器 `localStorage`；媒体 URL 用 `?token=`，注意访问日志/浏览器历史，务必 HTTPS 且限制日志权限。
 - `/files/*` 的双重防护：先按段拒绝 `..`、编码过的 `/`、空段，再 `path.resolve` + `realpath`
   校验最终路径仍在 root 内（含符号链接逃逸）。
 - 请求体上限 1MB（超出 413）；未知路由与未知 API 一律 404 JSON。
@@ -235,8 +309,8 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8686/                        
 ## 已知限制 / 未做项（v1 范围外）
 
 - **视频封面首次生成有延迟**：串行队列生成，277 个视频在本机约 1 分钟；生成前接口 `cover` 为 `null`。
-- **封面不随文件内容更新**：封面按壁纸 id 缓存，替换同路径文件后需要删 `data/covers/<id>.jpg` 再重扫。
-- **不做认证体系与多用户**：只有可选共享 `AUTH_TOKEN`。
+- **封面不随文件内容更新**：封面按壁纸 id 缓存，替换同路径文件后需要删 `data/profiles/<profileId>/covers/<id>.jpg` 再重扫。
+- **不做认证体系与多用户**：只有可选共享 `AUTH_TOKEN`；当前 Windows 客户端不发送 token，启用后客户端 401（详见部署要点）。
 - **视频时长未采集**：需要 ffprobe，v1 只显示扩展名徽标（设计里写的是「时长占位」）。
 - **壁纸索引不落盘**：进程重启后靠启动扫描重建（几千文件约 1 秒内）。
 - **播放列表不校验成员存在性**：允许先加后扫描；`expand=items` 会跳过失效成员。

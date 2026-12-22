@@ -1,8 +1,8 @@
 # LiveWallpaper Server —— 通用 docker compose 示例（不限定平台）
 # 用法：
-#   1) 把 WALLPAPER_DIR 指向你的壁纸目录（可写在同目录 .env：WALLPAPER_DIR=/srv/wallpapers）
+#   1) cp .env.example .env，把 WALLPAPER_DIR 指向你的壁纸目录（宿主机绝对路径）；HOST_PORT/TZ 按需修改
 #   2) docker compose up -d --build
-#   3) 浏览器打开 http://<主机>:8686
+#   3) 浏览器打开 http://<主机>:<HOST_PORT>（HOST_PORT 默认 8686）
 services:
   livewallpaper-server:
     build:
@@ -13,19 +13,20 @@ services:
     container_name: livewallpaper-server
     restart: unless-stopped
     ports:
-      # 左侧是宿主机端口，可改成任意未被占用的端口；容器内固定 8686
-      - "8686:8686"
+      # 左侧是宿主机端口（.env 的 HOST_PORT 可改），容器内固定 8686
+      - "${HOST_PORT:-8686}:8686"
     environment:
       PORT: "8686"
       DATA_DIR: /data
-      # 可选：日志与文件时间显示时区（容器已装 tzdata）
-      TZ: "Asia/Shanghai"
-      # 暴露到公网/不可信网络时务必打开，并换成至少 32 位的随机字符串：
-      # AUTH_TOKEN: "change-me-to-a-long-random-string"
+      # 日志与文件时间显示时区（容器已装 tzdata）；可在 .env 设 TZ
+      TZ: "${TZ:-Asia/Shanghai}"
+      # 访问令牌（可选；留空=不鉴权）。⚠ 当前 Windows 客户端不发送 Authorization：
+      # 启用后客户端会收到 401、无法使用；只给浏览器/WebUI 用时再在 .env 里设 AUTH_TOKEN（见 README「部署要点」）。
+      AUTH_TOKEN: "${AUTH_TOKEN:-}"
       # 可选：ffmpeg 不在默认 PATH 时指定
       # FFMPEG_PATH: /usr/bin/ffmpeg
     volumes:
-      # 配置、播放列表与视频封面（服务端写，必须可写）
+      # 配置、播放列表、Profile 数据与视频封面（服务端写，必须可写）
       - ./data:/data
       # 壁纸库（服务端只读，建议 :ro）。默认取同目录 ./wallpapers，或由 .env 的 WALLPAPER_DIR 覆盖
       - ${WALLPAPER_DIR:-./wallpapers}:/wallpapers:ro
