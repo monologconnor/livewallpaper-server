@@ -23,6 +23,7 @@ import { fileURLToPath } from 'node:url';
 
 import { ProfileRegistry, resolveProfileRequest, DEFAULT_PROFILE_ID } from './lib/profiles.mjs';
 import { createPixivAdapter } from './lib/sources/pixiv.mjs';
+import { createKemonoAdapter } from './lib/sources/kemono.mjs';
 import { registerSource } from './lib/sources/registry.mjs';
 import { Api, VERSION } from './lib/api.mjs';
 import { HttpError, forbidden, notFound, unauthorized } from './lib/errors.mjs';
@@ -421,11 +422,14 @@ async function serveStatic(req, res, pathname) {
 const registry = new ProfileRegistry({ dataDir: DATA_DIR });
 await registry.init();
 
-// 来源适配器：Pixiv 用户订阅（注册表从 R33a 空表升级为含 pixiv；可用 PIXIV_BASE_URL 指向本地 mock 测试）
+// 来源适配器：Pixiv 用户订阅 + Kemono 创作者订阅（可用 PIXIV_BASE_URL / KEMONO_BASE_URL 指向本地 mock 测试）
 const pixivAdapter = createPixivAdapter({ dataDir: DATA_DIR });
+const kemonoAdapter = createKemonoAdapter({ dataDir: DATA_DIR });
 registerSource(pixivAdapter);
+registerSource(kemonoAdapter);
+const sourceAdapters = new Map([[pixivAdapter.id, pixivAdapter], [kemonoAdapter.id, kemonoAdapter]]);
 
-const api = new Api({ registry, pixivAdapter });
+const api = new Api({ registry, pixivAdapter, sourceAdapters });
 console.log(`[nas-server] v${VERSION} 数据目录=${DATA_DIR}`);
 
 // 启动先加载 default 并扫一次：让 /api/health 的 wallpaperCount 立刻准确，也让首个页面请求有数据
