@@ -392,6 +392,35 @@ async function serveSubscriptionAvatar(req, res, pathname, profileId) {
   res.end(avatar.buffer);
 }
 
+/** 处理 `GET /previews/:subscriptionId/:sourceId/:pageIndex`：订阅作品原图页预览（鉴权/Profile 规则同 /thumbs） */
+async function serveSubscriptionPreview(req, res, pathname, profileId, searchParams) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    throw new HttpError(405, 'method_not_allowed', '只支持 GET/HEAD');
+  }
+  if (!pathname.startsWith('/previews/')) throw notFound('not_found', '缺少预览路径');
+  const raw = pathname.slice('/previews/'.length);
+  const parts = raw.split('/').map(decodeSegment);
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    throw notFound('not_found', '预览路径格式应为 /previews/<subscriptionId>/<sourceId>/<pageIndex>');
+  }
+  const pageText = parts[2];
+  if (!/^\d{1,6}$/.test(pageText)) throw new HttpError(400, 'invalid_page', '预览页序号必须是非负整数（pageIndex）');
+  const pageIndex = Number.parseInt(pageText, 10);
+  const flag = (value) => ['1', 'true', 'yes'].includes(String(value || '').trim().toLowerCase());
+  const includeR18 = flag(searchParams.get('includeR18')) || flag(req.headers['x-include-r18']);
+  const preview = await api.getSubscriptionPreview(profileId, parts[0], parts[1], pageIndex, { includeR18 });
+  res.writeHead(200, {
+    'Content-Type': preview.contentType,
+    'Content-Length': preview.buffer.length,
+    'Cache-Control': 'private, max-age=3600',
+  });
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  res.end(preview.buffer);
+}
+
 /** 处理 `/` 与 WebUI 静态资源（白名单，其余 404 JSON） */
 async function serveStatic(req, res, pathname) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -466,6 +495,7 @@ const server = http.createServer(async (req, res) => {
     const isCovers = pathname === '/covers' || pathname.startsWith('/covers/');
     const isThumbs = pathname === '/thumbs' || pathname.startsWith('/thumbs/');
     const isAvatars = pathname === '/avatars' || pathname.startsWith('/avatars/');
+    const isPreviews = pathname === '/previews' || pathname.startsWith('/previews/');
 
     if (isApi) {
       checkAuth(req, url, { allowQueryToken: false });
@@ -509,11 +539,20 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // Pixiv 订阅头像代理（/avatars/<subId>）
+    // 订阅头像代理（/avatars/<subId>）
     if (isAvatars) {
       checkAuth(req, url, { allowQueryToken: true });
       profileId = resolveProfileRequest({ header: headerProfile(req), query: url.searchParams.get('profile') });
       await serveSubscriptionAvatar(req, res, pathname, profileId);
+      status = res.statusCode;
+      return;
+    }
+
+    // 订阅作品原图页预览（/previews/<subId>/<sourceId>/<pageIndex>）：鉴权/Profile 规则同 /thumbs；不落盘壁纸库
+    if (isPreviews) {
+      checkAuth(req, url, { allowQueryToken: true });
+      profileId = resolveProfileRequest({ header: headerProfile(req), query: url.searchParams.get('profile') });
+      await serveSubscriptionPreview(req, res, pathname, profileId, url.searchParams);
       status = res.statusCode;
       return;
     }

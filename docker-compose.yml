@@ -34,7 +34,7 @@ services:
       KEMONO_COOKIE: "${KEMONO_COOKIE:-}"
       KEMONO_USER_AGENT: "${KEMONO_USER_AGENT:-}"
       KEMONO_UA: "${KEMONO_UA:-}"
-      # 真实 API 无 NSFW 标记时默认按 R-18 锁定（安全默认）；设 0 关闭（无标记按 SFW）。
+      # Pawchive 默认按 SFW 显示（无标记封面自动可见）；显式设 1 可恢复无标记即按 R-18 锁定（旧 Kemono 模式默认仍锁定）；0 关闭；显式 flags 始终优先。
       KEMONO_ASSUME_NSFW: "${KEMONO_ASSUME_NSFW:-}"
       # 可选：站点模式（pawchive|kemono；未设按 base 主机自动：pawchive.pw→pawchive，其余→旧兼容）；mock/镜像可用
       # KEMONO_SITE: "${KEMONO_SITE:-}"
