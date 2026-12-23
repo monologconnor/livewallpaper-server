@@ -26,6 +26,12 @@ services:
       # Pixiv 用户订阅（可选）：公开作品匿名可读；受限/R-18 可能需要登录。
       # Cookie 只留在服务端（.env 或数据卷 /data/pixiv-credentials.json，chmod 600），不写日志/响应/镜像。
       PIXIV_COOKIE: "${PIXIV_COOKIE:-}"
+      # Kemono 创作者订阅（可选，第二来源）：公开内容匿名可读；被 Cloudflare/访问策略拦截时按需配置自己的 Cookie。
+      # 仅 env 透传（不读文件）；只留在服务端，不写日志/响应/镜像。NAS 需能访问 kemono.cr 及 n*.kemono.cr（443）。
+      KEMONO_COOKIE: "${KEMONO_COOKIE:-}"
+      # 可选：测试/自建镜像时覆盖 Kemono 上游；生产保持注释（默认 https://kemono.cr）
+      # KEMONO_BASE_URL: "${KEMONO_BASE_URL:-https://kemono.cr}"
+      # KEMONO_FILE_BASE: "${KEMONO_FILE_BASE:-https://kemono.cr}"
       # 可选：ffmpeg 不在默认 PATH 时指定
       # FFMPEG_PATH: /usr/bin/ffmpeg
     volumes:

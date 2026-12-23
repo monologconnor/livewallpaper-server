@@ -3,7 +3,7 @@
 壁纸索引与播放列表服务端，带原生 WebUI；可部署在任何支持 Docker 或 Node.js 22+ 的主机（NAS、Linux、Windows、K8s）。
 **零外部 npm 依赖**：只用 Node.js 内置模块，不需要 `npm install`，镜像里没有 `node_modules`。
 视频封面由系统 `ffmpeg` 截帧生成（不是 npm 依赖；没有 ffmpeg 时视频退化为播放占位）。
-支持 **Pixiv 用户订阅源（MVP）**：按用户 ID/主页添加订阅、浏览该用户作品；点「喜欢该作品」= 把作品所有页保存到当前 Profile 的壁纸库成为普通 Work（本地落盘，不写 Pixiv 收藏）。
+支持 **多来源订阅（内置来源适配器）**：Pixiv 用户订阅 + **Kemono 创作者订阅（MVP，主要面向 Patreon 创作者）**；点「喜欢该作品」= 把作品所有可保存页保存到当前 Profile 的壁纸库成为普通 Work（本地落盘，不写来源站点收藏）。
 
 Windows 客户端与设计文档在主仓库：https://github.com/GiantappMan/livewallpaper
 
@@ -15,8 +15,9 @@ livewallpaper-server/
 │   ├── profiles.mjs    Profile 注册表、默认迁移、X-Profile / ?profile 解析
 │   ├── subscriptions.mjs  订阅 CRUD、作品缓存/TTL、缩略图/头像代理、喜欢=下载落盘任务队列
 │   ├── feed-store.mjs  订阅存储（sources/subscriptions/candidates/preferences；原子写）
-│   ├── sources/registry.mjs  来源适配器注册表（当前注册 pixiv）
+│   ├── sources/registry.mjs  来源适配器注册表 + SourceAdapter 契约（注册 pixiv、kemono；/api/sources 元数据）
 │   ├── sources/pixiv.mjs  Pixiv 适配器：目标解析、公开 AJAX 抓取、限速/重试/超时/凭证读取
+│   ├── sources/kemono.mjs Kemono 适配器（Patreon 等 service）：目标解析、帖子分页/规范化、图片附件过滤、限速/重试/可选 Cookie
 │   ├── covers.mjs      视频封面：ffmpeg 截帧、串行队列、.part 原子写、失败重试
 │   ├── scanner.mjs     递归扫描器：类型识别、稳定 id、忽略目录、上限截断、Work（work.json）
 │   ├── store.mjs       config.json / playlists.json 读写（原子写 + 损坏自动备份重建）
@@ -24,7 +25,7 @@ livewallpaper-server/
 ├── public/
 │   ├── index.html      WebUI 骨架
 │   ├── app.js          WebUI 交互（原生 JS，无构建；含 Profile 选择器/管理）
-│   ├── subscriptions.js  WebUI 订阅页（添加/浏览/喜欢落盘/R-18 锁定）
+│   ├── subscriptions.js  WebUI 订阅页（自动识别来源/来源徽标/添加/浏览/喜欢落盘/R-18 锁定/不支持占位）
 │   └── style.css       深色主题样式
 ├── data/               运行时数据，不入库：profiles.json、profiles/<id>/{config,playlists,占位,covers,subscription-works,thumbs}、
 │                       config.json（全局 server 段）、config.legacy.json（迁移备份）；可选 pixiv-credentials.json（0600）
@@ -94,7 +95,18 @@ node server.mjs
 | `PIXIV_MAX_CONCURRENCY` / `PIXIV_MIN_INTERVAL_MS` | `2` / `150` | 上游并发上限 / 最小请求间隔（礼貌抓取，可按 NAS 出口调整） |
 | `PIXIV_CACHE_TTL_MS` | `600000` | 订阅作品缓存有效期（10 分钟）；到期浏览时自动同步（仅启用中的订阅） |
 | `PIXIV_MAX_WORKS` / `PIXIV_MAX_PAGES` / `PIXIV_MAX_PAGE_BYTES` | `300` / `200` / `50MB` | 单用户最多抓取作品数 / 单作品页数上限 / 单页图片大小上限 |
-| `PIXIV_SAVE_QUEUE_MAX` | `20` | 每 Profile 保存（喜欢落盘）排队上限；队列并发 1 |
+| `PIXIV_SAVE_QUEUE_MAX` | `20` | 旧名（兼容）：每 Profile 保存（喜欢落盘）排队上限；队列并发 1；新名 `SAVE_QUEUE_MAX` 优先 |
+| `SAVE_QUEUE_MAX` | `20`（继承 `PIXIV_SAVE_QUEUE_MAX`） | 所有来源共享的每 Profile 保存队列上限 |
+| `KEMONO_COOKIE` | 空（匿名） | 可选 Kemono 登录 Cookie；仅 env，只留在服务端；只在服务端请求 Kemono 主站/`kemono.{cr,su,party}` 及其子域时附带；不进 API/日志/镜像/仓库 |
+| `KEMONO_USER_AGENT`（或 `KEMONO_UA`） | 正常浏览器 UA | 可选覆盖 Kemono 请求 UA（默认内置浏览器 UA） |
+| `KEMONO_BASE_URL` | `https://kemono.cr` | Kemono 站点/API 基础 URL；**仅测试/自建镜像**时指向本地 mock；生产保持默认 |
+| `KEMONO_FILE_BASE` | 同 `KEMONO_BASE_URL` | Kemono 媒体文件基础 URL；适配器拼 `${KEMONO_FILE_BASE}/data<file.path>`；**仅测试/自建文件域**时覆盖 |
+| `KEMONO_TIMEOUT_MS` / `KEMONO_IMAGE_TIMEOUT_MS` | `15000` / `30000` | Kemono JSON / 图片请求超时（ms） |
+| `KEMONO_MAX_RETRIES` / `KEMONO_RETRY_BASE_MS` / `KEMONO_RETRY_AFTER_MAX_MS` | `2` / `400` / `5000` | 瞬时失败（超时、429、5xx、网络错误）有限重试次数 / 指数退避基数 / Retry-After 上限（ms） |
+| `KEMONO_MAX_CONCURRENCY` / `KEMONO_MIN_INTERVAL_MS` | `2` / `150` | Kemono 上游并发上限 / 最小请求间隔（礼貌抓取） |
+| `KEMONO_CACHE_TTL_MS` | `600000` | Kemono 订阅作品缓存有效期（10 分钟）；到期浏览时自动同步（仅启用中的订阅） |
+| `KEMONO_MAX_POSTS` | `500` | 单创作者最多缓存帖子/作品数（1–5000）；超出时标记 `truncated:true` |
+| `KEMONO_MAX_PAGES` / `KEMONO_MAX_PAGE_BYTES` / `KEMONO_MAX_THUMB_BYTES` | `100` / `50MB` / `15MB` | 单帖可保存图片页数上限（超出列表标 `too_many_pages`）/ 单页图片大小上限 / 首图缩略图代理大小上限 |
 
 ```bash
 PORT=9000 DATA_DIR=/var/lib/livewallpaper AUTH_TOKEN='一段随机长字符串' node server.mjs
@@ -167,7 +179,10 @@ powershell -File scripts\build-image.ps1 -Multi -Push                    # Windo
    `covers/` 原样保留不删，并写 `.migration-profile-v1.json` 标记。迁移后 `data/config.json` 只剩全局 `server` 段。
    回退到旧版 v1 服务端：停服，把 `config.legacy.json` 复制回 `config.json`，再启动旧镜像（旧 playlists/covers 一直在原处）。
 9. 建议：端口只在内网/可信网段开放；不要直接把 8686 做公网端口映射（见下方「反向代理 / HTTPS / 大文件」与「安全说明」）。
-10. **Pixiv 订阅（可选）**：NAS/容器需要能出网访问 `www.pixiv.net`、`i.pximg.net`（443）。公开作品匿名可读；如需 R-18/受限内容或更稳定的访问，可在 `.env` 增加 `PIXIV_COOKIE=...`（compose 已透传），或把 JSON `{"cookie":"..."}` 放到数据卷的 `pixiv-credentials.json` 并 `chmod 600`（容器内 `/data/pixiv-credentials.json`）。Cookie 只留在服务端，不会出现在 API/WebUI/日志/镜像/仓库里；不要提交 `.env` 或凭证文件。不配置也能添加订阅和浏览公开作品，受限错误会明确返回 `auth_required`。
+10. **订阅来源（可选）**：
+    - Pixiv：NAS/容器需要能出网访问 `www.pixiv.net`、`i.pximg.net`（443）。公开作品匿名可读；如需 R-18/受限内容或更稳定的访问，可在 `.env` 增加 `PIXIV_COOKIE=...`（compose 已透传），或把 JSON `{"cookie":"..."}` 放到数据卷的 `pixiv-credentials.json` 并 `chmod 600`（容器内 `/data/pixiv-credentials.json`）。不配置也能添加订阅和浏览公开作品，受限错误会明确返回 `auth_required`。
+    - Kemono：NAS/容器需要能出网访问 `kemono.cr` 及媒体域 `n*.kemono.cr`（443；如启用镜像域则为其对应域）。公开内容匿名可读；如遇 Cloudflare/访问策略限制，可在 `.env` 增加 `KEMONO_COOKIE=...`（compose 已透传），仅支持环境变量（本轮不读文件）。不配置也能添加订阅和浏览公开内容，被拦截返回 `cloudflare_blocked`。
+    - 所有 Cookie 只留在服务端，不会出现在 API/WebUI/日志/镜像/仓库里；不要提交 `.env` 或凭证文件。
 
 ### 部署要点
 
@@ -243,8 +258,9 @@ Base `/api`，响应 `application/json; charset=utf-8`；错误统一 `{"error":
 | GET | `/api/export` | 客户端全量同步快照 `{version, serverTime, wallpapers, playlists, profile}` |
 | GET / POST | `/api/profiles` | Profile 列表 / 新建 `{name, roots?, scan?}` → 201（不使用 profile 上下文） |
 | GET / PATCH / DELETE | `/api/profiles/:id` | 单条 / 改名 `{name}` / 删除（default 不可删，删除只删服务端数据不碰壁纸库） |
-| GET | `/api/sources` | 只读：适配器列表（含 `pixiv` 及 capabilities）+ `configured` + `sourceStatus.pixiv.{available,authConfigured}` |
-| GET / POST | `/api/subscriptions` | 订阅列表 `{schema,readonly:false,total,items,sourceStatus}` / 新建 `{source:"pixiv", target:"<数字ID或主页URL>", name?}` → 201 `{subscription}` |
+| GET | `/api/sources` | 只读：适配器列表（`pixiv`、`kemono`，含 `displayName/services/capabilities/authRequired/available/authConfigured`）+ `configured` + `sourceStatus.{pixiv,kemono}.{available,authConfigured,services?}` |
+| GET / POST | `/api/subscriptions` | 订阅列表 `{schema,readonly:false,total,items,sourceStatus}` / 新建兼容多种 body：`{source:"pixiv"\|"kemono", target, name?}`、`{source:"kemono", service, userId, name?}`、`{input}` 或 `{url}`（无 source 时自动识别；旧调用无 source/target 纯数字默认 Pixiv）→ 201 `{subscription}` |
+| POST | `/api/subscriptions/parse` | 服务端离线解析入口：`{input}`（也接受 `url`/`target`）→ 200 `{ok:true,source,sourceName,displayName,target,userId,service?,serviceName?,capabilities}`；失败 400 标准错误 + 顶层 `{ok:false,errorCode,service?}`；不访问上游、不创建订阅 |
 | GET / PATCH / DELETE | `/api/subscriptions/:id` | 单条 `{subscription}` / 改 `{name?, enabled?, intervalMin?}` / 删除 `{deleted:true,id}`（不删除已落盘作品） |
 | POST | `/api/subscriptions/:id/sync` | 立即同步该用户作品（更新缓存/lastSyncAt/lastError）→ `{ok,subscription,syncedAt,total,added,removed,...}` |
 | GET | `/api/subscriptions/:id/works?page=&pageSize=` | 浏览缓存作品（默认 pageSize 24，上限 50；兼容 `size`；`?refresh=1` 强制同步，`?hideR18=1` 隐藏 R-18）：`{items,total,page,pageSize,hasMore,subscription,...}` |
@@ -253,8 +269,8 @@ Base `/api`，响应 `application/json; charset=utf-8`；错误统一 `{"error":
 | GET | `/api/candidates`、`/api/preferences` | 只读（`preferences` 含内部写入的 `kind:"like"` 喜欢/落盘记录）；外部写操作仍 501 `not_implemented` |
 | GET | `/files/:rootId/*` | 文件流（HTTP 模式与 WebUI 预览），支持 Range，防目录穿越 |
 | GET | `/covers/:id` | 视频封面 JPEG（`id` 为 16 位 hex），404 JSON 表示还没生成 |
-| GET | `/thumbs/:subscriptionId/:sourceId` | Pixiv 订阅作品缩略图的服务端代理/缓存（R-18 需 `?includeR18=1` 或 `X-Include-R18: 1`） |
-| GET | `/avatars/:subscriptionId` | Pixiv 订阅用户头像的服务端代理/缓存 |
+| GET | `/thumbs/:subscriptionId/:sourceId` | 多来源订阅作品缩略图的服务端代理/缓存（按订阅来源适配器取上游；R-18 需 `?includeR18=1` 或 `X-Include-R18: 1`；不支持作品 404） |
+| GET | `/avatars/:subscriptionId` | 多来源订阅用户/创作者头像的服务端代理/缓存 |
 | GET | `/` | WebUI |
 
 约定：
@@ -304,7 +320,7 @@ Base `/api`，响应 `application/json; charset=utf-8`；错误统一 `{"error":
   幂等：重复点击返回现有状态/任务，不重复下载；失败后可再次调用重试（新任务）。
   错误：`400 invalid_work_id/unsupported_work/too_many_pages`，`404 not_found/work_not_found`，`409 no_library_root/library_root_missing/library_root_not_writable/work_dir_conflict`，`429 save_queue_full`。
 - `GET /api/works-save-jobs/:jobId` → `{id, subscriptionId, sourceId, workId, status:"queued"|"running"|"done"|"failed", progress:{done,total}, receivedBytes, createdAt, updatedAt, startedAt, finishedAt, error:null|{code,message,causeCode?}, result:null|{saved,alreadySaved,workId,subscriptionId,workDir,pageCount,sizeBytes,quality:{original,regular},fallbacks:[],warning}}`；未知/非法 id → `404 job_not_found`（任务记录仅保留在当前服务进程内，最近 100 条）。
-- `GET /api/sources` → `{schema:1, readonly:true, adapters:[{id:"pixiv",name,description,capabilities:["subscribe","browse","like","thumbnail"]}], configured:[], sourceStatus}`。
+- `GET /api/sources` → `{schema:1, readonly:true, adapters:[{id:"pixiv",name:"Pixiv",displayName:"Pixiv",description,capabilities:["subscribe","browse","like","thumbnail"],services:[],authRequired:false,available:true,authConfigured:false},{id:"kemono",name:"Kemono",displayName:"Kemono",description,capabilities:[...],services:["patreon",...],authRequired:false,available:true,authConfigured:false}], configured:[], sourceStatus:{pixiv:{available:true,authConfigured:false},kemono:{available:true,authConfigured:false,services:[...]}}}`（多来源元数据/解析完整契约见下文「多来源订阅泛化与 Kemono…」）。
 - `GET /api/preferences` → `{schema:1, readonly:true, total, items}`：包含 `{id:"like:pixiv:<sourceId>", kind:"like", source:"pixiv", sourceId, workId:"pixiv:<id>", sourceUrl, subscriptionId, saved:true, likedAt, savedAt, jobId?}`。外部 `POST/PATCH/DELETE` 仍 `501 not_implemented`；`/api/candidates` 仍为空只读占位。
 - `GET /thumbs/:subscriptionId/:sourceId`（兼容 `?profile=&token=`；R-18 需 `?includeR18=1` 或 `X-Include-R18: 1`，否则 `403 r18_not_allowed`）→ 图片流（服务端代抓并缓存 `profiles/<id>/thumbs/<subId>__<sourceId>.bin`）。
 - `GET /avatars/:subscriptionId`（兼容 `?profile=&token=`）→ 头像流（服务端代抓并缓存）；API 返回的 `avatarUrl` 为 `/avatars/<subId>` 代理路径，不是 Pixiv 上游 URL。
@@ -313,7 +329,7 @@ Base `/api`，响应 `application/json; charset=utf-8`；错误统一 `{"error":
 
 **WorkItem 字段**：`source:"pixiv"`、`sourceId`、`title`、`author`、`authorId`、`pageCount`、`isR18`（别名 `r18`）、`xRestrict`、`illustType`、`workType`（`illust|manga|ugoira`）、`thumbUrl`/`thumbnail`/`previewUrl`（均为服务端代理路径 `/thumbs/<subId>/<sourceId>`；R-18 自动带 `?includeR18=1`，客户端在用户揭示封面之前不得请求）、`sourceUrl`、`tags`、`createTime`、`width`/`height`、`supported`/`unsupportedReason`（ugoira 或页面不完整为 `false`）、`workId`（`pixiv:<id>`）、`saveState`（`not_saved|queued|downloading|saved|failed`）、`saved`（已喜欢/已落盘唯一真值；`liked` 为别名）、`inLibrary`（当前 export/索引可见）、`progress`（`{done,total}` 或 `null`）、`error`（失败时 `{code,message}`）、`savedAt`。不返回内部 `pages`/上游图片 URL/任何凭证。
 
-**错误码速查**：`invalid_target`/`invalid_source`/`unsupported_source`/`invalid_name`/`invalid_interval`/`invalid_enabled`/`invalid_work_id`/`invalid_body`（400）；`already_subscribed`（409，带 `existingId`）；`user_not_found`（404）；`auth_required`（403，需配置 Pixiv 凭证或上游受限）；`rate_limited`（429）；`upstream_timeout`（504）；`upstream_error`/`upstream_bad_response`（502）；`work_not_found`（404）；`unsupported_work`/`too_many_pages`（400）；`no_library_root`/`library_root_missing`/`library_root_not_writable`/`work_dir_conflict`（409）；`save_queue_full`（429）；任务 `error.code`：`download_failed`（含 `causeCode`：`upstream_forbidden/upstream_not_found/invalid_image/download_too_large/...`）、`auth_required`、`disk_full`、`rate_limited`、`unsupported_work`、`work_dir_conflict`、`no_library_root` 等；`job_not_found`（404）。
+**错误码速查**：`invalid_target`/`invalid_source`/`unsupported_source`/`invalid_post_url`/`unsupported_service`/`invalid_name`/`invalid_interval`/`invalid_enabled`/`invalid_work_id`/`invalid_body`（400）；`already_subscribed`（409，带 `existingId`）；`user_not_found`（Pixiv 404）；`creator_not_found`（Kemono 404）；`auth_required`（Pixiv 403，需配置 Pixiv 凭证或上游受限）；`cloudflare_blocked`（Kemono 502，需检查 Cookie/访问策略）；`upstream_unreachable`/`upstream_error`/`upstream_bad_response`/`upstream_forbidden`（502）；`rate_limited`（429）；`upstream_timeout`（504）；`download_too_large`（413）；`work_not_found`（404）；`unsupported_work`/`too_many_pages`（400）；`no_library_root`/`library_root_missing`/`library_root_not_writable`/`work_dir_conflict`（409）；`save_queue_full`（429）；任务 `error.code`：`download_failed`（含 `causeCode`：`upstream_forbidden/upstream_not_found/invalid_image/download_too_large/...`）、`auth_required`、`cloudflare_blocked`、`upstream_timeout`、`upstream_unreachable`、`upstream_error`、`disk_full`、`rate_limited`、`unsupported_work`、`work_dir_conflict`、`no_library_root` 等；`job_not_found`（404）。Kemono 完整错误/unsupportedReason 枚举见下一节。
 
 ### R-18 / 版权与合规
 
@@ -361,6 +377,54 @@ Base `/api`，响应 `application/json; charset=utf-8`；错误统一 `{"error":
 
 - 每 Profile 文件：`subscriptions.json`（订阅列表）、`preferences.json`（like 记录）、`subscription-works/<subId>.json`（作品缓存；含内部下载 URL，**API 不透出**）、`thumbs/<subId>__<sourceId>.bin` 与 `thumbs/avatar__<subId>.bin`（缩略图/头像缓存）。旧 R33a 的 `{schema:1, items:[]}` / 旧数组格式无需迁移，直接兼容。
 
+## 多来源订阅泛化与 Kemono / Patreon 创作者（MVP）
+
+> 本轮把 R51 的 Pixiv 硬编码拆为 **内置来源适配器插件**：`lib/sources/*.mjs` + `lib/sources/registry.mjs` + 统一 `SourceAdapter` 契约；`SubscriptionService`（`lib/subscriptions.mjs`）不再按来源写分支，而是调用适配器的 `parseTarget/resolveCreator/listWorks/getWorkDetail/workIdFor/workDirFor/sourceUrlFor/isValidSourceId/downloadAsset/authConfigured/status`（旧名 `resolveUser/fetchWorks/fetchWorkDetail/downloadBinary` 作为别名保留），来源相关错误码与限额/展示名由适配器给出。
+> 当前内置：`pixiv`（旧行为、旧数据、旧接口兼容）、`kemono`。未来加来源：新建 `lib/sources/<id>.mjs` 实现契约 → `server.mjs` 注册并加入 `sourceAdapters`；客户端通过 `/api/sources` + `/api/subscriptions/parse` 发现来源，不需硬编码新来源。
+> **RSS / RSSHub 本轮不实现**：以后如需只作为可选的 `rss` 长尾适配器（仅最新条目、没有全量历史目录/关注同步），不改变核心与客户端。
+
+### `/api/sources` 元数据与来源状态
+
+- `GET /api/sources` → `adapters` 按注册顺序（`pixiv`、`kemono`），每项：`{id, name, displayName, description, capabilities, services, authRequired, available, authConfigured}`。
+  - `pixiv`: `services: []`、`authRequired:false`、`available:true`、`authConfigured` 取决于 `PIXIV_COOKIE`/凭证文件；`capabilities` 保持 `["subscribe","browse","like","thumbnail"]`。
+  - `kemono`: `services: ["patreon","fanbox","fantia","gumroad","subscribestar","discord","dlsite","boosty","afdian"]`（白名单；MVP 主要验证 Patreon）、`authRequired:false`、`available:true`、`authConfigured` 取决于 `KEMONO_COOKIE`；同样 4 个 capabilities。
+- `sourceStatus`: `pixiv:{available,authConfigured}`；`kemono:{available,authConfigured,services:[...]}`。
+- 来源展示字段：订阅视图与作品项都带 `source`（`pixiv|kemono`）与 `sourceName`；Kemono 另有 `service`、`serviceName`（如 `patreon` / `Patreon`）；订阅视图保留 `target/userId/service/displayName/avatarUrl/enabled/intervalMin/lastSyncAt/lastError/syncState/state/worksCount/createdAt/updatedAt`。
+
+### 服务端解析入口 `POST /api/subscriptions/parse`
+
+- 请求：`{ "input": "..." }`（也接受 `url` 或 `target` 字段）；**纯本地解析，不访问上游、不创建订阅**。
+- 成功 200：`{ "ok": true, "source": "pixiv|kemono", "sourceName": "Pixiv|Kemono", "displayName": "…", "target": "<canonical>", "userId": "<id>", "service"?: "patreon", "serviceName"?: "Patreon", "capabilities": [...] }`。
+- 失败 400：标准错误结构 `{ "error": { "code": "...", "message": "..." }, "ok": false, "errorCode": "...", "service"?: "..." }`（`error.code` 与顶层 `errorCode` 同值；`service` 细节在 `unsupported_service` 时给出）。
+- 自动识别顺序：先匹配 `pixiv`，再 `kemono`；无法识别返回 `invalid_target`。具体优先规则：
+  - **纯数字默认 Pixiv**（例：`"1001"` → `source:pixiv,target:"1001"`）；Kemono 纯数字默认 Patreon 仅在显式 `source:"kemono"` 或 `service:userId` 时生效。
+  - `https://www.pixiv.net/users/<id>`（旧 R51 规则）→ Pixiv。
+  - `https://kemono.cr/patreon/user/<id>`（可无协议/`www.`/尾斜杠/query/hash；兼容 `kemono.su`/`kemono.party` 旧镜像域）→ Kemono `target:"patreon:<id>"`。
+  - `patreon:<id>` / `<service>:<userId>`（service 白名单内）→ Kemono `target:"<service>:<userId>"`。
+  - `/<service>/user/<id>/post/<postId>` 帖子链接 → **400 `invalid_post_url`**，提示填写创作者主页链接或 `service:userId`。
+  - 非白名单 service（如 `onlyfans`）→ **400 `unsupported_service`**（`service` 详情）。
+  - 其它域名/多余路径/非法字符/路径穿越 → **400 `invalid_target`**。
+- `POST /api/subscriptions` 也接受 `{input}` 或 `{url}`（无 `source` 时自动识别）；仍兼容 `{source,target,name?}`、`{source:"kemono",service,userId,name?}`。旧调用完全省略 `source` 且用 `target`（如纯数字 Pixiv）→ 默认 Pixiv。未知 `source` → `400 unsupported_source`。
+
+### Kemono 适配器（`lib/sources/kemono.mjs`）
+
+- **目标**：`{source:"kemono", target:"patreon:146566587", name?}`（也接受主页 URL 或 `service+userId`）。订阅存储 `source:"kemono"`、`target:"<service>:<userId>"`、`service`、`userId`；订阅 id = `sub_` + sha1(`kemono:<service>:<userId>`) 前 12 位（与 Pixiv id 空间不同）；显示名来自创作者资料，头像仅 `/avatars/<subId>` 代理（无头像则 `avatarUrl:null`）。
+- **上游依据（公开资料，未访问真实站点验证）**：Kemono API v1（gallery-dl 标注 `Kemono API v1.3.0 https://kemono.cr/documentation/api`）：
+  - `GET {KEMONO_BASE_URL}/api/v1/<service>/user/<userId>` 创作者资料；
+  - `GET {KEMONO_BASE_URL}/api/v1/<service>/user/<userId>/posts?o=<offset>` 帖子列表（每页 50；`o` 为偏移）；
+  - `GET {KEMONO_BASE_URL}/api/v1/<service>/post/<postId>` 帖子详情（保存任务下载前重取）；
+  - 媒体：`${KEMONO_FILE_BASE}/data<file.path>`（API 示例 `path:"/5b/74/<hash>.jpg"` → `/data/5b/74/<hash>.jpg`；默认 `KEMONO_FILE_BASE` 同 `KEMONO_BASE_URL`）。
+  - 字段：`{id,user,service,title,published,file:{name,path}|null,attachments:[{name,path}],flags:{nsfw,...}}`；兼容字符串化 JSON 的 `file`/`attachments`（gallery-dl issue #8929）与无标题/空附件。
+  - **分页稳健性**：参考 gallery-dl PR #6931，官方接口 `o=`（空）与 `o=0` 可能相差最新几条；适配器先探测一次 `/posts?o=`（空），再从 `o=0,50,100...` 固定步长拉取，按 `post.id` 去重合并，不因短页提前停止（继续固定步长直到空页/达到 `KEMONO_MAX_POSTS`），避免漏掉最新/中间帖子（gallery-dl issue #7404 曾因短页提前终止）。`totalIds` 为去重后数量；超出上限 `truncated:true`；结果按 `createTime` 新→旧排序。
+- **每帖一件作品**：`sourceId = post.id`（`[A-Za-z0-9_-]{1,80}`），`workId = "kemono:<service>:<postId>"`，`title = post.title` 或 `未命名帖子 <id>`，`author = 创作者名`，`authorId = userId`，`sourceUrl = https://kemono.cr/<service>/user/<userId>/post/<postId>`，`createTime` 取 `published`（回退 `added/edited`），`tags:[]`，`isR18/r18/xRestrict` 来自 `flags.nsfw`（或 post `nsfw/r18`），`width/height:null`。
+- **媒体策略（MVP 仅图片/动图）**：主 `file` 若为图片/gif 先作为第 0 页，其后 `attachments` 中的图片/gif 按原顺序追加；识别扩展名 `jpg/jpeg/png/gif/webp/avif/bmp/jfif`；视频（mp4/webm/mov/mkv/avi/flv/blv…）与非图片附件（zip/pdf/psd…）不下载、不生成页面；`pageCount` = 可保存图片页数；`pagesComplete` = 是否有图片页。**图片+其它附件** 仍 `supported:true`，只保存图片页。**无可播放图片** → `supported:false`，`unsupportedReason` 取：`video_only`（含视频且无图片）、`unsupported_attachment`（无图片但有非图片附件）、`non_image_only`（空帖或仅非图片主文件）；若可保存页数超过 `KEMONO_MAX_PAGES`（默认 100）→ 列表 DTO 标 `supported:false, unsupportedReason:"too_many_pages"` 且不返回缩略图；直接 POST like 返回 `400 too_many_pages`。`supported:false` 的 `thumbUrl/previewUrl/thumbnail` 均为 `null`，客户端不请求封面。`inline`（正文内嵌图）本轮不解析，仅 `file` + `attachments`；`ignoredMediaCount` 计数仅内部缓存记录，不在公开 DTO 暴露。
+- **缩略图/头像**：`thumbUrl/previewUrl = /thumbs/<subscriptionId>/<postId>`（非 R-18）；R-18 时自动带 `?includeR18=1`。缩略图取首张可保存图片 URL，由服务端代抓、校验 magic、缓存到 `thumbs/<subId>__<sourceId>.bin`，大小上限 `KEMONO_MAX_THUMB_BYTES`（默认 15MB；首图即缩略图）。R-18 未显式 `includeR18=1`/`X-Include-R18:1` → `403 r18_not_allowed`；不支持作品无上游缩略图 → `404 thumbnail_unavailable`。头像经 `/avatars/<subId>` 代抓 Kemono creator icon/avatar（1MB 上限）。
+- **喜欢=本地落盘**：`POST /api/subscriptions/:id/works/:sourceId/like` 与 Pixiv 契约一致（200 已存在/202 queued job/429 队列满...）。下载目录 `roots[0]/works/kemono_<service>_<postId>/`（服务端白名单 service + 安全字符校验，防路径穿越）；临时目录 `.tmp-kemono_<service>_<postId>-<jobId>/`；全部图片页下载成功并校验 magic 后才原子 `rename` 为正式目录，失败清理临时目录；不覆盖已有同 id 目录；非同一作品目录冲突 `409 work_dir_conflict`；重复 like 幂等返回 `alreadySaved:true`。`work.json`：`schema:1, id:"kemono:<service>:<postId>", source:"kemono", sourceId:"<postId>", service, postId, userId, title, author, authorId, sourceUrl, cover:"p0.<ext>", pageCount, pages:[{page,file,originalName,quality:"original"}], missingPages:[], tags:[], createTime, xRestrict:0|1, nsfw?:true, published?, state:"local", subscriptionId, savedAt, createdAt, updatedAt`。文件名重编号为 `p0.<ext>…`（magic 嗅探真实扩展名）。完成后自动 `rescan` 当前 profile → `/api/export` 与 `/api/wallpapers` 立即出现 `type:"Work"` 普通作品；`/files/<profile>/works/kemono_<service>_<postId>/...` 可取回。删除订阅不删除已落盘 Work 与 preferences like 记录。R-18 帖子的 like 即用户主动保存，不再要求 `allowR18`。
+- **错误码（Kemono 适配器）**：`invalid_target`/`invalid_post_url`/`unsupported_service`（400，解析）；`creator_not_found`（404，创作者不存在）；`cloudflare_blocked`（502，上游 401/403 或 Cloudflare 拦截，提示可配置 `KEMONO_COOKIE`）；`upstream_unreachable`（502，DNS/连接/网络失败）；`upstream_timeout`（504）；`rate_limited`（429，重试耗尽/Retry-After 超上限）；`upstream_error`（502，5xx 重试耗尽）；`upstream_bad_response`（502，坏 JSON/格式异常）；`upstream_forbidden`（图片下载 401/403）；`download_too_large`（413）；`invalid_image`（400 下载内容非图片）。喜欢/保存任务错误与 Pixiv 相同：`unsupported_work`（400，带原因）、`too_many_pages`（400）、`work_not_found`（404）、`work_dir_conflict`（409）、`no_library_root`/`library_root_missing`/`library_root_not_writable`（409）、`save_queue_full`（429）、`invalid_work_id`（400）、`not_found`（404）；任务失败 `error.code=download_failed` 可带 `causeCode`（如 `upstream_not_found`/`invalid_image`/`cloudflare_blocked` 等），或直接透传 `cloudflare_blocked`/`upstream_timeout`/`upstream_unreachable`/`upstream_bad_response`/`upstream_error`/`rate_limited` 等。
+- **Cookie/UA 与出网**：仅支持环境变量 `KEMONO_COOKIE`（可选）；只在服务端请求 `KEMONO_BASE_URL` 同源或 `kemono.cr`/`kemono.su`/`kemono.party` 及其子域时附带，不返回/不写日志；可 `KEMONO_USER_AGENT` 覆盖 UA；上游重定向只允许同源或上述 Kemono 域。`cloudflare_blocked`/`upstream_forbidden` 无凭证内容，需用户自行在服务端配置合法 Cookie。NAS/容器需能访问 `kemono.cr`、`n*.kemono.cr`（以及实际媒体域/镜像域）。
+- **合规/NSFW**：Kemono 是第三方归档站点，内容版权归原作者/原平台（如 Patreon）；仅用于个人备份，请遵守所在地区法律、Kemono/Patreon 服务条款与作者使用规约；不要公开再分发、商用或大规模抓取；保持礼貌限速（默认并发 2、最小间隔 150ms）；R-18 默认锁定、显式揭示/点击才请求；用户对订阅内容与保存行为负责。
+- **已知限制/未做**：不访问/未实测真实 Kemono（网络受限，全部自动化只用本地 mock；真实站点字段/Cloudflare/Cookie/文件域重定向可能变化）；`inline` 内嵌图/视频/动图转码不支持；不保存视频页；超页数默认上限 100 可调；`KEMONO_COOKIE` 仅 env 不支持凭证文件；不解析帖子 content 正文/标题内标签（tags 暂空）；发布任务仅内存、重启不恢复；无断点续传；保存队列每 profile 并发 1、跨来源共享；`sourceId` 仅在该订阅的 service 内唯一，跨来源靠 `workId:"kemono:<service>:<postId>"` 与订阅专属缓存/缩略图目录隔离。
+
 ## 作品（Work）
 
 一个作品 = 一个壁纸项（多页）：
@@ -378,7 +442,7 @@ Base `/api`，响应 `application/json; charset=utf-8`；错误统一 `{"error":
   竖图/宽图不会被裁切；视频有封面时显示封面，否则显示播放占位；点卡片开灯箱或 `<video>` 播放。
 - 多选：卡片右上角复选框，底部浮出操作条，可加入已有播放列表或「新建并加入」。
 - 播放列表：新建、重命名、删除、成员上移/下移/移除、播放时长（`mm:ss`）与随机播放开关。
-- 订阅页：输入 Pixiv 用户 ID 或主页链接（可选备注）添加订阅；左侧订阅列表（头像/显示名/备注/启用开关/删除确认/最近同步或错误）；右侧作品网格（缩略图、×N 页数、R-18 标记与默认锁定封面「显示封面」、作者/标签、喜欢按钮状态：喜欢该作品 → 保存中/下载中进度 → ✓ 已喜欢·已落盘 / 重试保存）；「隐藏 R-18」「刷新作品」「加载更多」；保存成功自动刷新壁纸库计数，可切回「壁纸」立即看到新 Work。R-18 封面默认不加载，揭示才请求；缩略图/头像只走服务端代理。
+- 订阅页（多来源）：输入 Pixiv 用户 ID/主页链接或 Kemono 创作者链接/`service:userId`（自动识别来源，输入下方显示「Pixiv」或「Kemono · Patreon」识别徽标；可选备注）添加订阅；服务端无法识别/帖子链接/不支持 service 会就地提示。左侧订阅列表（来源徽标、头像、显示名/备注、来源副标题、启用开关/删除确认/最近同步或错误）；右侧作品网格（来源徽标、缩略图、×N 页数、R-18 标记与默认锁定封面「显示封面」、作者/标签、喜欢按钮状态：喜欢该作品 → 保存中/下载中进度 → ✓ 已喜欢·已落盘 / 重试保存）；不支持保存的 Kemono 帖子（纯视频/非图片附件/空帖/超页数）显示中性占位与原因、按钮禁用且不请求封面/不 POST；「隐藏 R-18」「刷新作品」「加载更多」；保存成功自动刷新壁纸库计数，可切回「壁纸」立即看到新 Work。R-18 封面默认不加载，揭示才请求；缩略图/头像只走服务端代理。
 - 全部操作走 API，成功后只刷新对应区域，不整页刷新。
 
 ## 安全说明
@@ -423,5 +487,5 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8686/                        
 - **壁纸索引不落盘**：进程重启后靠启动扫描重建（几千文件约 1 秒内）。
 - **播放列表不校验成员存在性**：允许先加后扫描；`expand=items` 会跳过失效成员。
 - **无 HTTPS、无 CORS**：客户端是 WPF（非浏览器），WebUI 同源，v1 不涉及。
-- **Pixiv 订阅 MVP 限制**：仅 `pixiv` 一个来源；仅按数字用户 ID/主页 URL 订阅（不按用户名搜索）；只读公开 AJAX 接口（非官方 API，可能变更/限流/需登录）；不保存 ugoira 动图、不做 Pixiv 站内 like、不做批量/取消下载、不做定时自动同步（仅手动 sync 与缓存 TTL 惰性刷新）；保存任务在内存中、重启不恢复未完成任务；同一作品不能跨来源去重（仅同 `pixiv:<id>` 幂等）；无断点续传；原图→regular 回退仅针对 403/404/410。自动化测试仅针对本地 mock，未访问真实 Pixiv/真实登录/真实 NAS。
+- **订阅 MVP 限制**：已支持 `pixiv`、`kemono` 两个来源；RSS/RSSHub 本轮不做（以后仅作为可选 `rss` 适配器：只最新条目、无全量历史/关注同步）。Pixiv 仅按数字用户 ID/主页 URL 订阅（不按用户名搜索）；Kemono 仅按创作者主页 URL/`service:userId`/（显式 source 时）数字 ID 订阅（不搜索、不按帖子 URL 订阅）；只读公开接口/非官方站点 API（可能变更/限流/需登录或 Cookie）；不保存 Pixiv ugoira、不保存 Kemono 视频/非图片附件/正文内嵌图、不做站内 like/收藏、不做批量/取消下载、不做定时自动同步（仅手动 sync 与缓存 TTL 惰性刷新）；保存任务在内存中、重启不恢复未完成任务；跨来源/跨 service 通过 `workId` 复合 key 隔离（Pixiv `pixiv:<id>`、Kemono `kemono:<service>:<postId>`），不会互相覆盖；无断点续传；Pixiv 原图→regular 回退仅针对 403/404/410。自动化测试仅针对本地 mock（mock Pixiv / mock Kemono），未访问真实 Pixiv/Kemono/真实登录/真实 NAS；真实 Kemono 的字段、Cloudflare、Cookie、文件域重定向需用户实测。
 - Windows 客户端与设计文档见主仓库：https://github.com/GiantappMan/livewallpaper
