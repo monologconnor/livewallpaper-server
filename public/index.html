@@ -146,6 +146,48 @@
       <p class="dialog-tip">路径是<b>服务端</b>文件系统上的绝对路径，例如容器里的 <code>/wallpapers</code>。仅保存到当前 Profile。</p>
       <div id="roots-editor" class="roots-editor"></div>
       <button id="btn-add-root" class="btn btn-ghost" type="button">+ 添加壁纸库</button>
+      <div id="net-proxy-section" class="net-proxy-section" aria-labelledby="net-proxy-title">
+        <h3 id="net-proxy-title">全局网络代理 <span class="global-tag">全局 · 所有 Profile 共用</span></h3>
+        <p class="dialog-tip">只代理<b>服务端</b>对来源站点（Kemono / Pixiv）的出站请求；其他设备的浏览器不受影响。支持 <code>http://</code>、<code>https://</code>、<code>socks5://</code>（<code>socks5h://</code> 等价，域名交给代理远程解析）。保存后立即生效，无需重启。若上游仍返回 Cloudflare 拦截，可能还需在服务端配置 <code>KEMONO_COOKIE</code>。</p>
+        <div class="form-row">
+          <span class="form-label">启用出网代理</span>
+          <label class="net-proxy-switch" for="net-proxy-enabled">
+            <input id="net-proxy-enabled" type="checkbox" aria-describedby="net-proxy-hint">
+            <span>启用（关闭则直连）</span>
+          </label>
+        </div>
+        <div class="form-row">
+          <label class="form-label" for="net-proxy-url">代理地址</label>
+          <input id="net-proxy-url" type="text" autocomplete="off" spellcheck="false" placeholder="http://192.168.1.10:7890" aria-describedby="net-proxy-hint">
+        </div>
+        <p id="net-proxy-hint" class="dialog-tip net-proxy-hint">示例：<code>http://192.168.1.10:7890</code>（HTTP/HTTPS 代理，NAS 上 Clash/mihomo 等混合端口通常用 http 类型）、<code>https://host:port</code> 或 <code>socks5://host:1080</code>。端口必填；可在地址里写用户名/密码（如 <code>http://user:pass@host:7890</code>，特殊字符用 URL 编码），也可在下方单独填写。</p>
+        <div class="net-proxy-grid">
+          <div class="form-row net-proxy-field">
+            <label class="form-label" for="net-proxy-username">用户名（可选）</label>
+            <input id="net-proxy-username" type="text" autocomplete="off" spellcheck="false" placeholder="代理认证用户名">
+          </div>
+          <div class="form-row net-proxy-field">
+            <label class="form-label" for="net-proxy-password">密码（可选）</label>
+            <input id="net-proxy-password" type="password" autocomplete="new-password" spellcheck="false" placeholder="未设置（可选）" aria-describedby="net-proxy-password-tip">
+          </div>
+        </div>
+        <label class="net-proxy-clear" id="net-proxy-clear-row" for="net-proxy-clear-password" hidden>
+          <input id="net-proxy-clear-password" type="checkbox">
+          <span>清除已保存的密码</span>
+        </label>
+        <p id="net-proxy-password-tip" class="dialog-tip net-proxy-hint">密码只保存在服务端数据目录的 <code>network-settings.json</code>（权限 0600），不会回显到页面/接口/日志；留空保持不变。清空用户名也会清除密码。</p>
+        <div class="form-row">
+          <label class="form-label" for="net-proxy-noProxy">noProxy（可选）</label>
+          <input id="net-proxy-noProxy" type="text" autocomplete="off" spellcheck="false" placeholder="localhost,127.0.0.1,.internal" aria-describedby="net-proxy-noproxy-tip">
+        </div>
+        <p id="net-proxy-noproxy-tip" class="dialog-tip net-proxy-hint">逗号分隔的主机/域名后缀/通配符（如 <code>127.*</code>、<code>.internal</code>）；命中者直连。默认不隐式绕过任何地址。</p>
+        <p id="net-proxy-status" class="dialog-tip net-proxy-status" role="status" aria-live="polite">正在读取代理设置…</p>
+        <p id="net-proxy-result" class="net-proxy-result" role="status" aria-live="polite" hidden></p>
+        <div class="net-proxy-actions">
+          <button id="btn-net-proxy-test" class="btn" type="button">测试连接</button>
+          <button id="btn-net-proxy-save" class="btn btn-primary" type="button">保存代理</button>
+        </div>
+      </div>
       <p id="settings-error" class="form-error" hidden></p>
       <div class="dialog-actions">
         <button value="cancel" class="btn" type="submit" formnovalidate>取消</button>

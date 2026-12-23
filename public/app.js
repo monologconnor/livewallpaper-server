@@ -1121,6 +1121,12 @@ function openSettings() {
   editor.textContent = '';
   for (const root of config.roots) editor.appendChild(rootRow(root));
   $('dlg-settings').showModal();
+  if ($('net-proxy-section')) {
+    // 全局代理独立于当前 Profile；每次打开对话框重新读取，避免显示过期状态
+    loadNetworkSettings().catch((err) => {
+      setNetworkProxyResult(`读取代理设置失败：${err.message || '请稍后重试'}`, 'error');
+    });
+  }
 }
 
 function rootRow(root = { id: '', label: '', path: '' }) {
@@ -1167,6 +1173,127 @@ async function saveSettings() {
   renderRootFilter();
   await Promise.all([loadWallpapers(), loadPlaylists(), loadHealth()]);
   toast('设置已保存，并已重新扫描', 'ok');
+}
+
+// ---------------------------------------------------------------- R53 全局出网代理设置
+
+/** 已保存的代理安全视图（绝不保存/显示明文密码） */
+let networkSettingsView = null;
+let networkProxyBusy = false;
+
+function networkProxyUrlForDisplay(s) {
+  if (!s || !s.host || !s.port) return '';
+  const host = String(s.host).includes(':') ? `[${s.host}]` : s.host;
+  return `${s.scheme || 'http'}://${host}:${s.port}`;
+}
+
+function applyNetworkSettings(s) {
+  networkSettingsView = s || null;
+  const enabled = $('net-proxy-enabled');
+  if (!enabled) return;
+  enabled.checked = !!s?.enabled;
+  $('net-proxy-url').value = networkProxyUrlForDisplay(s);
+  $('net-proxy-username').value = s?.username || '';
+  $('net-proxy-noProxy').value = s?.noProxy || '';
+  const pwd = $('net-proxy-password');
+  pwd.value = '';
+  pwd.placeholder = s?.hasPassword ? '已保存（留空保持不变）' : '未设置（可选）';
+  const clear = $('net-proxy-clear-password');
+  clear.checked = false;
+  pwd.disabled = false;
+  const clearRow = $('net-proxy-clear-row');
+  if (clearRow) clearRow.hidden = !s?.hasPassword;
+  const result = $('net-proxy-result');
+  if (result) { result.hidden = true; result.textContent = ''; result.className = 'net-proxy-result'; }
+  const status = $('net-proxy-status');
+  if (status) {
+    if (s?.host && s?.port) {
+      const sourceNote = s.source === 'env' ? '（来自环境变量；在此保存后以 WebUI 设置为准）' : '';
+      status.textContent = `当前保存：${s.proxyUrlMasked || networkProxyUrlForDisplay(s)} · ${s.enabled ? '已启用' : '未启用'}${sourceNote}`;
+    } else {
+      status.textContent = '当前未配置代理（来源请求直连）。';
+    }
+  }
+}
+
+async function loadNetworkSettings() {
+  if (!$('net-proxy-section')) return null;
+  const s = await apiFetch('/api/network-settings');
+  applyNetworkSettings(s);
+  return s;
+}
+
+function networkProxyFormBody() {
+  const url = $('net-proxy-url').value.trim();
+  const body = {
+    enabled: $('net-proxy-enabled').checked,
+    proxyUrl: url,
+    noProxy: $('net-proxy-noProxy').value.trim(),
+  };
+  const pwd = $('net-proxy-password').value;
+  const clear = $('net-proxy-clear-password').checked;
+  const urlHasCreds = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(url);
+  const username = $('net-proxy-username').value;
+  // 若用户直接把 user:pass@ 写进地址栏，用户名/密码以 URL 为准；仅在单独字段有值时才覆盖
+  if (!urlHasCreds) {
+    if (username !== '') body.username = username;
+    else if (networkSettingsView?.username) body.username = ''; // 清空已保存的用户名 → 同时清除密码
+  } else if (username !== '') body.username = username;
+  if (pwd !== '') body.password = pwd;
+  if (clear) body.clearPassword = true;
+  return body;
+}
+
+function setNetworkProxyBusy(busy) {
+  networkProxyBusy = !!busy;
+  for (const id of ['btn-net-proxy-save', 'btn-net-proxy-test']) {
+    const btn = $(id);
+    if (btn) btn.disabled = networkProxyBusy;
+  }
+}
+
+function setNetworkProxyResult(text, kind) {
+  const box = $('net-proxy-result');
+  if (!box) return;
+  box.hidden = false;
+  box.className = `net-proxy-result${kind ? ` ${kind}` : ''}`;
+  box.textContent = text;
+}
+
+async function saveNetworkProxy() {
+  if (networkProxyBusy) return;
+  setNetworkProxyBusy(true);
+  setNetworkProxyResult('正在保存代理设置…', '');
+  try {
+    const s = await apiFetch('/api/network-settings', { method: 'PUT', body: networkProxyFormBody() });
+    applyNetworkSettings(s);
+    setNetworkProxyResult(s.enabled ? `代理设置已保存并启用：${s.proxyUrlMasked}（后续来源请求立即生效）` : '代理设置已保存（当前未启用，来源请求直连）', 'ok');
+  } catch (err) {
+    setNetworkProxyResult(`保存失败：${err.message || '代理设置无效'}`, 'error');
+  } finally {
+    setNetworkProxyBusy(false);
+  }
+}
+
+async function testNetworkProxy() {
+  if (networkProxyBusy) return;
+  setNetworkProxyBusy(true);
+  setNetworkProxyResult('正在测试连接（经代理探测目标站点）…', '');
+  try {
+    const res = await apiFetch('/api/network-settings/test', { method: 'POST', body: networkProxyFormBody() });
+    if (res && res.ok) {
+      const ms = Number.isFinite(res.ms) ? `，耗时 ${res.ms} ms` : '';
+      setNetworkProxyResult(`连接成功：代理可用${res.viaProxy ? '（经代理 CONNECT/握手）' : ''}${ms}`, 'ok');
+    } else {
+      const code = res?.errorCode ? `（${res.errorCode}）` : '';
+      const ms = Number.isFinite(res?.ms) ? `，耗时 ${res.ms} ms` : '';
+      setNetworkProxyResult(`连接失败${code}：${res?.error || '未知错误'}${ms}`, 'error');
+    }
+  } catch (err) {
+    setNetworkProxyResult(`测试失败：${err.message || '请求错误'}`, 'error');
+  } finally {
+    setNetworkProxyBusy(false);
+  }
 }
 
 // ---------------------------------------------------------------- 事件绑定
@@ -1238,6 +1365,25 @@ function bindEvents() {
 
   $('btn-settings').addEventListener('click', openSettings);
   $('btn-add-root').addEventListener('click', () => $('roots-editor').appendChild(rootRow()));
+  if ($('btn-net-proxy-save')) $('btn-net-proxy-save').addEventListener('click', () => saveNetworkProxy().catch(reportError));
+  if ($('btn-net-proxy-test')) $('btn-net-proxy-test').addEventListener('click', () => testNetworkProxy().catch(reportError));
+  if ($('net-proxy-clear-password')) {
+    $('net-proxy-clear-password').addEventListener('change', () => {
+      const clear = $('net-proxy-clear-password').checked;
+      const pwd = $('net-proxy-password');
+      if (clear) { pwd.value = ''; pwd.disabled = true; } else pwd.disabled = false;
+    });
+  }
+  const netProxyUrl = $('net-proxy-url');
+  if (netProxyUrl) {
+    netProxyUrl.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        // 地址输入回车不要提交整个设置表单（顶层保存会关闭对话框）
+        event.preventDefault();
+        testNetworkProxy().catch(reportError);
+      }
+    });
+  }
 
   // R33b：Profile 选择器（只影响本浏览器）+ 管理对话框
   $('profile-select').addEventListener('change', () => {
