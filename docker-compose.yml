@@ -26,20 +26,23 @@ services:
       # Pixiv 用户订阅（可选）：公开作品匿名可读；受限/R-18 可能需要登录。
       # Cookie 只留在服务端（.env 或数据卷 /data/pixiv-credentials.json，chmod 600），不写日志/响应/镜像。
       PIXIV_COOKIE: "${PIXIV_COOKIE:-}"
-      # Kemono 创作者订阅（可选，第二来源）：公开内容匿名可读；被 Cloudflare/访问策略拦截时按需配置自己的 Cookie。
-      # 仅 env 透传（不读文件）；只留在服务端，不写日志/响应/镜像。NAS 需能访问 kemono.cr 及 n*.kemono.cr（443）。
+      # Kemono/Pawchive 创作者订阅（可选，第二来源；默认上游已切 Pawchive：https://pawchive.pw）。
+      # Pawchive 公开 API 不需要 Cookie；统一使用可辨识应用 UA（禁止浏览器 UA 伪装）；文件主机需合理限速（默认 1 请求/秒、并发 1）。
+      KEMONO_APP_USER_AGENT: "${KEMONO_APP_USER_AGENT:-}"
+      # 以下旧 Kemono Cookie/浏览器 UA 仅旧站兼容模式（KEMONO_SITE=kemono 或 KEMONO_BASE_URL 指向旧站）使用；Pawchive 模式忽略。
+      # NAS 需能访问 pawchive.pw、img.pawchive.pw、n1-n4.pawchive.pw（443）；旧站兼容需访问 kemono.cr 及 n*.kemono.cr。
       KEMONO_COOKIE: "${KEMONO_COOKIE:-}"
-      # 可选 UA 覆盖：Cloudflare/DDoS-Guard 的 clearance Cookie 与浏览器 UA 绑定，
-      # 配置 KEMONO_COOKIE 时请同时设置与浏览器一致的 KEMONO_USER_AGENT（或 KEMONO_UA）。
       KEMONO_USER_AGENT: "${KEMONO_USER_AGENT:-}"
       KEMONO_UA: "${KEMONO_UA:-}"
       # 真实 API 无 NSFW 标记时默认按 R-18 锁定（安全默认）；设 0 关闭（无标记按 SFW）。
       KEMONO_ASSUME_NSFW: "${KEMONO_ASSUME_NSFW:-}"
-      # 可选：测试/自建镜像时覆盖 Kemono 上游；生产保持注释（默认 https://kemono.cr）
-      # KEMONO_BASE_URL: "${KEMONO_BASE_URL:-https://kemono.cr}"
-      # KEMONO_FILE_BASE: "${KEMONO_FILE_BASE:-https://kemono.cr}"
-      # 可选：Kemono 缩略图独立 CDN 基址（真实默认 https://img.kemono.cr；mock/镜像时取消注释覆盖）
-      # KEMONO_THUMB_BASE: "${KEMONO_THUMB_BASE:-https://img.kemono.cr}"
+      # 可选：站点模式（pawchive|kemono；未设按 base 主机自动：pawchive.pw→pawchive，其余→旧兼容）；mock/镜像可用
+      # KEMONO_SITE: "${KEMONO_SITE:-}"
+      # 可选：测试/自建镜像/旧站兼容时覆盖上游；生产保持注释（默认 https://pawchive.pw）
+      # KEMONO_BASE_URL: "${KEMONO_BASE_URL:-https://pawchive.pw}"
+      # KEMONO_FILE_BASE: "${KEMONO_FILE_BASE:-https://pawchive.pw}"
+      # 可选：缩略图独立 CDN 基址（Pawchive 默认 https://img.pawchive.pw；旧 Kemono 默认 https://img.kemono.cr；mock/镜像时取消注释覆盖）
+      # KEMONO_THUMB_BASE: "${KEMONO_THUMB_BASE:-https://img.pawchive.pw}"
       # 全局出网代理（明确要求时可在 WebUI「设置 → 全局网络代理」配置，写入数据卷 network-settings.json 0600）。
       # 以下 env fallback 仅在未保存 network-settings.json 时生效（HTTPS_PROXY 优先；NO_PROXY 直连名单）。
       # 如希望用 .env 的代理 env 作为 fallback，取消下面注释（WebUI 保存后自动以 WebUI 为准）：
