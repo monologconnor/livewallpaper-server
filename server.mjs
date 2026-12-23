@@ -25,6 +25,7 @@ import { ProfileRegistry, resolveProfileRequest, DEFAULT_PROFILE_ID } from './li
 import { createPixivAdapter } from './lib/sources/pixiv.mjs';
 import { createKemonoAdapter } from './lib/sources/kemono.mjs';
 import { registerSource } from './lib/sources/registry.mjs';
+import { initNetworkSettings } from './lib/network-settings.mjs';
 import { Api, VERSION } from './lib/api.mjs';
 import { HttpError, forbidden, notFound, unauthorized } from './lib/errors.mjs';
 
@@ -422,6 +423,10 @@ async function serveStatic(req, res, pathname) {
 const registry = new ProfileRegistry({ dataDir: DATA_DIR });
 await registry.init();
 
+// 全局出网代理设置：DATA_DIR/network-settings.json（0600；不写 profile）；未保存时回退 HTTPS_PROXY/HTTP_PROXY/ALL_PROXY/NO_PROXY。
+// 必须在创建来源适配器前加载；保存后 http-client 每次请求重新读取，立即生效。
+await initNetworkSettings(DATA_DIR, { env: process.env, warn: (msg) => console.warn(msg) });
+
 // 来源适配器：Pixiv 用户订阅 + Kemono 创作者订阅（可用 PIXIV_BASE_URL / KEMONO_BASE_URL 指向本地 mock 测试）
 const pixivAdapter = createPixivAdapter({ dataDir: DATA_DIR });
 const kemonoAdapter = createKemonoAdapter({ dataDir: DATA_DIR });
@@ -465,9 +470,10 @@ const server = http.createServer(async (req, res) => {
     if (isApi) {
       checkAuth(req, url, { allowQueryToken: false });
       const apiPath = decodeSegment(pathname.slice('/api'.length));
-      // /api/profiles* 是 registry 管理，不需要 profile 上下文；其余 API 先解析 header/query（冲突/非法 → 400）
+      // /api/profiles* 是 registry 管理、/api/network-settings* 是全局出网代理设置：都不需要 profile 上下文（X-Profile 忽略）
       const isProfilesApi = apiPath === '/profiles' || apiPath.startsWith('/profiles/');
-      profileId = isProfilesApi
+      const isNetworkSettingsApi = apiPath === '/network-settings' || apiPath.startsWith('/network-settings/');
+      profileId = isProfilesApi || isNetworkSettingsApi
         ? null
         : resolveProfileRequest({ header: headerProfile(req), query: url.searchParams.get('profile') });
       const body = await readJsonBody(req);
