@@ -18,6 +18,8 @@ livewallpaper-server/
 │   ├── sources/registry.mjs  来源适配器注册表 + SourceAdapter 契约（注册 pixiv、kemono；/api/sources 元数据）
 │   ├── sources/pixiv.mjs  Pixiv 适配器：目标解析、公开 AJAX 抓取、限速/重试/超时/凭证读取
 │   ├── sources/kemono.mjs Kemono 适配器（Patreon 等 service）：目标解析、帖子分页/规范化、图片附件过滤、限速/重试/可选 Cookie
+│   ├── http-client.mjs  统一出站 HTTP 客户端（零依赖；直连/HTTP/HTTPS/SOCKS5 代理、CONNECT/TLS、Basic 认证、超时/大小上限/错误区分）
+│   ├── network-settings.mjs 全局出网代理设置（DATA_DIR/network-settings.json 0600、掩码视图、密码保留/清除、env fallback）
 │   ├── covers.mjs      视频封面：ffmpeg 截帧、串行队列、.part 原子写、失败重试
 │   ├── scanner.mjs     递归扫描器：类型识别、稳定 id、忽略目录、上限截断、Work（work.json）
 │   ├── store.mjs       config.json / playlists.json 读写（原子写 + 损坏自动备份重建）
@@ -97,6 +99,10 @@ node server.mjs
 | `PIXIV_MAX_WORKS` / `PIXIV_MAX_PAGES` / `PIXIV_MAX_PAGE_BYTES` | `300` / `200` / `50MB` | 单用户最多抓取作品数 / 单作品页数上限 / 单页图片大小上限 |
 | `PIXIV_SAVE_QUEUE_MAX` | `20` | 旧名（兼容）：每 Profile 保存（喜欢落盘）排队上限；队列并发 1；新名 `SAVE_QUEUE_MAX` 优先 |
 | `SAVE_QUEUE_MAX` | `20`（继承 `PIXIV_SAVE_QUEUE_MAX`） | 所有来源共享的每 Profile 保存队列上限 |
+| `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`（及小写） | 空 | 可选 env fallback：仅当 `DATA_DIR/network-settings.json` 不存在时作为出网代理；`HTTPS_PROXY` 优先。WebUI 保存过代理设置后（即使 enabled=false）以文件为准，不再使用 env |
+| `NO_PROXY`（及小写） | 空 | env fallback 时的直连名单（逗号/空白分隔；支持 `*`、`127.*`、`.internal`、IP/CIDR、`host:port`、`<local>`） |
+| `NETWORK_PROXY_ENV_FALLBACK` | `1` | 设为 `0` 禁用上述 env fallback（只使用 WebUI/network-settings.json） |
+| `PROXY_TEST_TARGET` / `PROXY_TEST_TIMEOUT_MS` | `www.kemono.cr:443` / `9000` | `POST /api/network-settings/test` 的探测目标（host[:port]；**mock 测试专用覆盖**）与超时（ms，500–30000） |
 | `KEMONO_COOKIE` | 空（匿名） | 可选 Kemono 登录 Cookie；仅 env，只留在服务端；只在服务端请求 Kemono 主站/`kemono.{cr,su,party}` 及其子域时附带；不进 API/日志/镜像/仓库 |
 | `KEMONO_USER_AGENT`（或 `KEMONO_UA`） | 正常浏览器 UA | 可选覆盖 Kemono 请求 UA（默认内置浏览器 UA） |
 | `KEMONO_BASE_URL` | `https://kemono.cr` | Kemono 站点/API 基础 URL；**仅测试/自建镜像**时指向本地 mock；生产保持默认 |
@@ -261,6 +267,8 @@ Base `/api`，响应 `application/json; charset=utf-8`；错误统一 `{"error":
 | GET | `/api/sources` | 只读：适配器列表（`pixiv`、`kemono`，含 `displayName/services/capabilities/authRequired/available/authConfigured`）+ `configured` + `sourceStatus.{pixiv,kemono}.{available,authConfigured,services?}` |
 | GET / POST | `/api/subscriptions` | 订阅列表 `{schema,readonly:false,total,items,sourceStatus}` / 新建兼容多种 body：`{source:"pixiv"\|"kemono", target, name?}`、`{source:"kemono", service, userId, name?}`、`{input}` 或 `{url}`（无 source 时自动识别；旧调用无 source/target 纯数字默认 Pixiv）→ 201 `{subscription}` |
 | POST | `/api/subscriptions/parse` | 服务端离线解析入口：`{input}`（也接受 `url`/`target`）→ 200 `{ok:true,source,sourceName,displayName,target,userId,service?,serviceName?,capabilities}`；失败 400 标准错误 + 顶层 `{ok:false,errorCode,service?}`；不访问上游、不创建订阅 |
+| GET / PUT | `/api/network-settings` | 全局出网代理设置（所有 Profile 共用，无需 profile；`X-Profile` 忽略；安全视图不含明文密码/含密码 URL）：`GET` → `{schema,enabled,scheme,host,port,username,hasPassword,passwordSet,noProxy,proxyUrlMasked,configured,updatedAt,source}`；`PUT {enabled, proxyUrl}\|{enabled, scheme, host, port, username?, password?, clearPassword?, noProxy?}` → 200 保存并立即生效（写入 `DATA_DIR/network-settings.json`，0600） |
+| POST | `/api/network-settings/test` | 经当前保存的代理（或请求体草稿，不持久化）探测 `PROXY_TEST_TARGET`（默认 `www.kemono.cr:443`）：CONNECT/SOCKS5 握手 + TCP，端口 443 时再做目标 TLS 握手；返回 `{ok, viaProxy, ms, errorCode?, error?}`（代理错误/超时/目标不可达均为 HTTP 200 + `ok:false`；草稿校验错误 400） |
 | GET / PATCH / DELETE | `/api/subscriptions/:id` | 单条 `{subscription}` / 改 `{name?, enabled?, intervalMin?}` / 删除 `{deleted:true,id}`（不删除已落盘作品） |
 | POST | `/api/subscriptions/:id/sync` | 立即同步该用户作品（更新缓存/lastSyncAt/lastError）→ `{ok,subscription,syncedAt,total,added,removed,...}` |
 | GET | `/api/subscriptions/:id/works?page=&pageSize=` | 浏览缓存作品（默认 pageSize 24，上限 50；兼容 `size`；`?refresh=1` 强制同步，`?hideR18=1` 隐藏 R-18）：`{items,total,page,pageSize,hasMore,subscription,...}` |
@@ -425,6 +433,75 @@ Base `/api`，响应 `application/json; charset=utf-8`；错误统一 `{"error":
 - **合规/NSFW**：Kemono 是第三方归档站点，内容版权归原作者/原平台（如 Patreon）；仅用于个人备份，请遵守所在地区法律、Kemono/Patreon 服务条款与作者使用规约；不要公开再分发、商用或大规模抓取；保持礼貌限速（默认并发 2、最小间隔 150ms）；R-18 默认锁定、显式揭示/点击才请求；用户对订阅内容与保存行为负责。
 - **已知限制/未做**：不访问/未实测真实 Kemono（网络受限，全部自动化只用本地 mock；真实站点字段/Cloudflare/Cookie/文件域重定向可能变化）；`inline` 内嵌图/视频/动图转码不支持；不保存视频页；超页数默认上限 100 可调；`KEMONO_COOKIE` 仅 env 不支持凭证文件；不解析帖子 content 正文/标题内标签（tags 暂空）；发布任务仅内存、重启不恢复；无断点续传；保存队列每 profile 并发 1、跨来源共享；`sourceId` 仅在该订阅的 service 内唯一，跨来源靠 `workId:"kemono:<service>:<postId>"` 与订阅专属缓存/缩略图目录隔离。
 
+## 全局出网代理（WebUI 设置，R53）
+
+> 用途：NAS/容器的服务端可能无法直连 Kemono/Pixiv；在 **WebUI「设置」→「全局网络代理」** 配置一个出网代理后，所有来源适配器（Kemono / Pixiv）的上游 HTTP 请求统一经代理，所有 Profile 共用；不代理 WebUI 静态文件、本机 `/api`、本地壁纸库读写，其他设备的浏览器不受影响。保存后**立即生效**（后续请求；进行中的请求不追溯），无需重启。
+
+### 支持协议与认证
+
+- **HTTP 代理** `http://host:port`：HTTP 目标走标准 absolute-form GET；HTTPS 目标走 `CONNECT host:port` 隧道 + 目标 TLS（证书校验保持开启）。
+- **HTTPS 代理** `https://host:port`：先 TLS 到代理（校验代理证书），再按 HTTP 代理工作（CONNECT 后可在隧道内再 TLS 到目标；支持嵌套 TLS）。
+- **SOCKS5** `socks5://host[:port]` / `socks5h://host[:port]`：无认证或用户名/密码认证（RFC 1929；`socks5h://` 归一化为 `socks5`，域名目标一律交给代理远程解析）。端口必填。
+- **Basic 认证**：可写在代理 URL 内（`http://user:pass@host:port`，特殊字符用 URL 编码，如 `@`→`%40`、`:`→`%3A`）或单独字段 `username` / `password`；密码留空/缺省=保持已存，`clearPassword:true` 或 `username:""` 清除；清空用户名同时清除密码。
+- **noProxy**（可选）：逗号/空白分隔；支持 `*`、`127.*`、`.internal`、域名后缀、IP、IPv4 CIDR、`host:port`、`<local>`。默认不隐式绕过 localhost/内网（是否绕过完全由配置决定；env fallback 时使用 `NO_PROXY`）。
+- **env fallback（已实现）**：仅当 `DATA_DIR/network-settings.json` 不存在时，服务端启动读取 `HTTPS_PROXY`（优先）→ `HTTP_PROXY` → `ALL_PROXY`（小写兼容）作为代理、`NO_PROXY` 作为直连名单；`NETWORK_PROXY_ENV_FALLBACK=0` 可关闭。**在 WebUI 保存过任意代理设置后（包括停用 `enabled:false`）以文件为准，不再使用环境变量**。建议生产直接用 WebUI 配置。
+- **安全/存储**：配置持久化到 `DATA_DIR/network-settings.json`（**权限 0600**，含代理密码；不写入任何 profile JSON/订阅缓存/播放列表，不进 git，不进镜像，不写入日志）。API/WebUI 只返回 `hasPassword`/`passwordSet` 与掩码 `proxyUrlMasked`（如 `http://user:***@host:port`，无密码时无 `***`）；错误消息不包含密码、`Proxy-Authorization`、含凭据 URL 或堆栈。
+- **哪些请求会走代理**：`lib/http-client.mjs` 的 `httpRequest` 被 Pixiv/Kemono 适配器所有出站 GET 使用（用户/创作者资料、作品/帖子列表/详情、缩略图/头像代理、图片/视频等资源下载）；代理重定向在适配器内手动处理，每次重定向请求重新读取代理设置并再次走代理（同一主机/允许的 Kemono 镜像域；跨站重定向仍按原策略拒绝）。WebUI/本地 API/本地库不经过代理。
+- **实现**：零 npm 依赖；`node:http`/`node:https`/`node:tls`/`node:net`；不跟随重定向、响应体完整缓冲并受 `maxBytes` + 总超时约束；请求结束销毁 socket（无连接池）；保留原有超时/重试/429 Retry-After/限速/并发语义（代理配置类错误**不重试**，快速失败）。
+
+### API 契约（`/api/network-settings`）
+
+统一挂载在 `/api` 下：`AUTH_TOKEN` 开启时与其它 `/api` 一样需要 `Authorization: Bearer <token>`；**不需要 profile**（`X-Profile` 被忽略，非法值也不影响）。
+
+- `GET /api/network-settings` → 200（示例）：
+
+```json
+{ "schema": 1, "enabled": true, "scheme": "http", "host": "192.168.1.10", "port": 7890,
+  "username": "user", "hasPassword": true, "passwordSet": true, "noProxy": "localhost,127.0.0.1",
+  "proxyUrlMasked": "http://user:***@192.168.1.10:7890", "configured": true,
+  "updatedAt": "2026-12-23T11:00:00.000Z", "source": "file" }
+```
+
+  - 未配置：`enabled:false, configured:false, scheme:"http", host:"", port:null, username:"", hasPassword:false, passwordSet:false, noProxy:"", proxyUrlMasked:"", updatedAt:null, source:"default"`；`source` 可为 `default|env|file|invalid`。
+  - **绝不返回** `password` 明文或完整含密码 URL。`hasPassword` 与 `passwordSet` 同值（兼容别名）。
+- `PUT /api/network-settings`：接受两种形式（可混合；未给字段保持已存）：
+  - `{ "enabled": true, "proxyUrl": "http://user:p%40ss@192.168.1.10:7890", "noProxy"?: "..." }`
+  - `{ "enabled": true, "scheme": "http|https|socks5", "host": "192.168.1.10", "port": 7890, "username"?: "...", "password"?: "...", "clearPassword"?: true, "noProxy"?: "..." }`
+  - 校验：协议仅 `http/https/socks5`（`socks5h` 归一为 `socks5`）；端口 `1–65535` 且 URL 形式必须带端口；URL 不允许路径/查询/片段；非法输入 → `400 invalid_proxy`（中文消息，不回显含密码 URL）；`enabled` 非布尔 → `400 invalid_enabled`；启用时必须配置 host+port。保存成功 200 返回同 GET 的安全视图；立即生效。`PUT {enabled:false}` 停用并保留已存地址/密码（便于以后重新启用）。未实现 `DELETE`（用 `PUT enabled=false` 停用；要彻底清除可 `enabled:false` + `clearPassword:true` + `username:""`/清空地址）。
+  - 密码合并规则：`password` 缺省或空字符串=保持已存；`clearPassword:true` 或 `username:""` 清除；用 `proxyUrl` 换到新地址/新账号且 URL 未含密码时旧密码不跟随；只回填 `scheme://host:port`（不含凭据）时同一代理保留已存用户名/密码，后续独立字段可覆盖。
+- `POST /api/network-settings/test`：请求体可空/`{}`（测试当前保存的代理）或带与 PUT 相同的草稿字段（如 `{enabled:true, proxyUrl,...}`、`{enabled:true, password:"..."}`；**不保存**）。返回 HTTP 200：
+  - 成功：`{ "ok": true, "viaProxy": true, "ms": 123 }`
+  - 代理未启用：`{ "ok": false, "viaProxy": false, "ms": 0, "errorCode": "proxy_disabled", "error": "未启用代理" }`
+  - 失败：`{ "ok": false, "viaProxy": true, "ms": 456, "errorCode": "proxy_auth_failed|proxy_unreachable|proxy_timeout|proxy_bad_response|upstream_unreachable|upstream_timeout", "error": "中文说明" }`
+  - 默认探测目标 `www.kemono.cr:443`（可用 `PROXY_TEST_TARGET` 覆盖，mock 测试用本地 target；`PROXY_TEST_TIMEOUT_MS` 默认 9000，500–30000）：经代理做 CONNECT 或 SOCKS5 握手；目标端口 443 时再完成目标 TLS 握手（证书校验开启）后立即断开，不发送 HTTP 请求、不读取上游内容。草稿本身非法仍返回 400 标准错误（`invalid_proxy` 等）。
+
+### 出站错误码（新增/最终；客户端需映射）
+
+- **代理阶段**（`httpRequest` 直接抛 `HttpError`，适配器原样透传；不重试、不混入上游文案）：
+  - `proxy_unreachable`（502）：无法连接代理服务器（拒绝连接/DNS 失败/连接重置/代理 HTTPS TLS 握手失败等）。消息：`无法连接代理服务器（请检查代理地址/端口/认证）：<安全原因，如 连接被拒绝（ECONNREFUSED）>`。
+  - `proxy_auth_failed`（502）：HTTP 代理 CONNECT/absolute-form 返回 407，或 SOCKS5 认证失败/无可用认证方式。消息：`代理认证失败（请检查代理用户名/密码）`（或 SOCKS5 不接受的变体）。
+  - `proxy_timeout`（504）：连接/握手代理超时（含代理阶段超时）。消息：`连接代理服务器超时（<ms>ms）`。
+  - `proxy_bad_response`（502）：代理返回无法识别/非 200 的 CONNECT 响应、SOCKS5 错误码/不支持的认证/地址类型/命令、或重定向/握手异常；消息如 `代理服务器无法连接目标站点（HTTP 502）`、`代理服务器拒绝建立隧道（HTTP 403）`、`代理服务器返回 SOCKS5 错误（...）`。**不是** `cloudflare_blocked`。
+- **直连/隧道建立后的目标失败**：保持原适配器映射——Pixiv：`upstream_timeout`(504)/`upstream_error`(502)；Kemono：`upstream_timeout`(504)/`upstream_unreachable`(502，消息 `无法连接 Kemono 上游：…` 或 `连接上游失败：…` 经代理隧道后目标失败时安全原因)；`upstream_error/upstream_bad_response/cloudflare_blocked` 等不变。
+- 保存任务 `job.error.code` 也透传上述代理码（`_mapJobError` 已加入）；`lastError.code` 同步记录；不产生原始异常堆栈/密码/含凭据 URL。
+- WebUI 订阅文案已加 `proxy_unreachable`/`proxy_auth_failed`/`proxy_timeout`/`proxy_bad_response`/`proxy_disabled`，并更新 `upstream_unreachable` 提示引导检查「设置 → 全局网络代理」；真实客户端（WPF R53）需按客户端自己的 l10n 映射这些新码（服务端消息已中文说明）。
+
+### WebUI 使用（「设置」对话框内）
+
+1. 顶栏点「设置」→ 滚动到 **「全局网络代理 · 全局 · 所有 Profile 共用」**（与服务器名称/roots 在同一设置对话框；顶部保存仍只保存服务器/Profile 设置，代理用区内「保存代理」独立保存）。
+2. 勾选「启用出网代理」；填代理地址（如 `http://192.168.1.10:7890`；支持 `https://`、`socks5://`，可带 URL 编码凭据）；用户名/密码可单独填（`input type=password`，**不回显已存密码**；占位 `已保存（留空保持不变）`；有已存密码时显示「清除已保存的密码」选项）。可选填 noProxy（如 `localhost,127.0.0.1,.internal`）。
+3. 「测试连接」：发送当前表单草稿（不保存）到 `/api/network-settings/test`，显示成功/失败原因+耗时+错误码；不显示密码。`Enter` 在地址输入框触发测试而非关闭对话框。
+4. 「保存代理」：保存并立即生效；显示成功/失败结果、当前保存的掩码地址与启用状态；`loading` 时两按钮禁用；所有控件有 label、`aria-describedby`、结果区 `role=status aria-live=polite`；对话框可滚动、窄屏单列；沿用暗色 token/焦点样式，无新增依赖/构建步骤。
+5. 说明：只代理 NAS 服务端对 Kemono/Pixiv 的请求；其他设备浏览器不受影响；若上游仍返回 Cloudflare 拦截，可能还需配置 `KEMONO_COOKIE`（代理不是绕 Cloudflare 的替代品）。
+6. 订阅页错误提示已增加代理引导文案（`无法连接来源站点…或到「设置 → 全局网络代理」检查代理设置` 等）。
+
+### 已知限制（代理）
+
+- 不代理 WebUI/本地 API/本地文件；不支持 SOCKS4/HTTP 认证之外的 Negotiate/NTLM 等（仅 Basic）；HTTPS 代理需有效且受信任的代理证书（不支持跳过校验）；目标 TLS 证书校验保持开启（mock 测试用自签测试 CA 仅通过 `NODE_EXTRA_CA_CERTS` 注入测试进程）。
+- 每个上游请求新建隧道/连接（无连接池），高延迟代理下性能可能低于直连；保存/加载大批量图片仍受每 Profile 并发 1 与来源限速约束。
+- 当前进行中的请求不追溯新设置；保存后后续请求立即生效。
+- 真实 NAS 上的代理地址/类型/认证/目标 Kemono 连通性由用户实测；自动化仅对本地 mock 代理/上游（HTTP 代理 CONNECT+TLS、HTTPS 代理、SOCKS5 带认证、错误密码/端口/超时/停用/noProxy/重启持久化）验证。真实站点若仍返回 `cloudflare_blocked` 属上游访问策略，需合法 Cookie/其它网络方案，不是代理层错误。
+
 ## 作品（Work）
 
 一个作品 = 一个壁纸项（多页）：
@@ -437,7 +514,7 @@ Base `/api`，响应 `application/json; charset=utf-8`；错误统一 `{"error":
 
 ## WebUI
 
-- 顶栏：搜索（防抖 + 回车）、类型筛选、壁纸库筛选、重新扫描、设置、播放列表、**订阅**（Pixiv 用户订阅页）。
+- 顶栏：搜索（防抖 + 回车）、类型筛选、壁纸库筛选、重新扫描、设置、播放列表、**订阅**（多来源订阅页）。**设置**对话框含全局出网代理区（保存/测试/清除密码，见「全局出网代理」章节）。
 - 壁纸网格：懒加载缩略图；缩略图用「底层模糊 + 上层 contain」两层（图片与视频封面共用），
   竖图/宽图不会被裁切；视频有封面时显示封面，否则显示播放占位；点卡片开灯箱或 `<video>` 播放。
 - 多选：卡片右上角复选框，底部浮出操作条，可加入已有播放列表或「新建并加入」。
@@ -455,6 +532,7 @@ Base `/api`，响应 `application/json; charset=utf-8`；错误统一 `{"error":
 - `/files/*` 的双重防护：先按段拒绝 `..`、编码过的 `/`、空段，再 `path.resolve` + `realpath`
   校验最终路径仍在 root 内（含符号链接逃逸）。
 - Pixiv 凭证只存服务端 env/`DATA_DIR/pixiv-credentials.json`（建议 `0600`）；API 不返回 Cookie/上游图片 URL，日志不打印凭证；`/thumbs`、`/avatars` 仅代抓并缓存图片，R-18 需显式参数。Pixiv 抓取由服务端发起（需出网），浏览器/客户端不直连 Pixiv。
+- 全局代理密码只存服务端 `DATA_DIR/network-settings.json`（0600）或 env fallback；API/WebUI 只返回掩码与 `hasPassword`；日志/错误不输出密码或 `Proxy-Authorization`；代理凭据不写 profile JSON/缓存/镜像。详见「全局出网代理」章节。
 - 请求体上限 1MB（超出 413）；未知路由与未知 API 一律 404 JSON。
 - WebUI 静态资源（`/`、`/app.js`、`/style.css`）不鉴权，页面本身不含壁纸数据；
   数据请求由 `app.js` 从 `localStorage` 读 token 后带 Bearer 头。
@@ -489,3 +567,4 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8686/                        
 - **无 HTTPS、无 CORS**：客户端是 WPF（非浏览器），WebUI 同源，v1 不涉及。
 - **订阅 MVP 限制**：已支持 `pixiv`、`kemono` 两个来源；RSS/RSSHub 本轮不做（以后仅作为可选 `rss` 适配器：只最新条目、无全量历史/关注同步）。Pixiv 仅按数字用户 ID/主页 URL 订阅（不按用户名搜索）；Kemono 仅按创作者主页 URL/`service:userId`/（显式 source 时）数字 ID 订阅（不搜索、不按帖子 URL 订阅）；只读公开接口/非官方站点 API（可能变更/限流/需登录或 Cookie）；不保存 Pixiv ugoira、不保存 Kemono 视频/非图片附件/正文内嵌图、不做站内 like/收藏、不做批量/取消下载、不做定时自动同步（仅手动 sync 与缓存 TTL 惰性刷新）；保存任务在内存中、重启不恢复未完成任务；跨来源/跨 service 通过 `workId` 复合 key 隔离（Pixiv `pixiv:<id>`、Kemono `kemono:<service>:<postId>`），不会互相覆盖；无断点续传；Pixiv 原图→regular 回退仅针对 403/404/410。自动化测试仅针对本地 mock（mock Pixiv / mock Kemono），未访问真实 Pixiv/Kemono/真实登录/真实 NAS；真实 Kemono 的字段、Cloudflare、Cookie、文件域重定向需用户实测。
 - Windows 客户端与设计文档见主仓库：https://github.com/GiantappMan/livewallpaper
+- **代理 MVP 限制**：见「全局出网代理 → 已知限制」；无连接池、仅 Basic 代理认证、未实现 DELETE（用 PUT enabled=false）；真实代理/Kemono 连通性需用户 NAS 实测；`proxy_unreachable`/`proxy_auth_failed`/`proxy_timeout`/`proxy_bad_response` 为新增错误码，客户端（WPF）需映射文案。

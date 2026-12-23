@@ -32,6 +32,13 @@ services:
       # 可选：测试/自建镜像时覆盖 Kemono 上游；生产保持注释（默认 https://kemono.cr）
       # KEMONO_BASE_URL: "${KEMONO_BASE_URL:-https://kemono.cr}"
       # KEMONO_FILE_BASE: "${KEMONO_FILE_BASE:-https://kemono.cr}"
+      # 全局出网代理（明确要求时可在 WebUI「设置 → 全局网络代理」配置，写入数据卷 network-settings.json 0600）。
+      # 以下 env fallback 仅在未保存 network-settings.json 时生效（HTTPS_PROXY 优先；NO_PROXY 直连名单）。
+      # 如希望用 .env 的代理 env 作为 fallback，取消下面注释（WebUI 保存后自动以 WebUI 为准）：
+      # HTTPS_PROXY: "${HTTPS_PROXY:-}"
+      # HTTP_PROXY: "${HTTP_PROXY:-}"
+      # ALL_PROXY: "${ALL_PROXY:-}"
+      # NO_PROXY: "${NO_PROXY:-}"
       # 可选：ffmpeg 不在默认 PATH 时指定
       # FFMPEG_PATH: /usr/bin/ffmpeg
     volumes:
