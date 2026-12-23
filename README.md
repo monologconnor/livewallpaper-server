@@ -104,7 +104,7 @@ node server.mjs
 | `NETWORK_PROXY_ENV_FALLBACK` | `1` | 设为 `0` 禁用上述 env fallback（只使用 WebUI/network-settings.json） |
 | `PROXY_TEST_TARGET` / `PROXY_TEST_TIMEOUT_MS` | `www.kemono.cr:443` / `9000` | `POST /api/network-settings/test` 的探测目标（host[:port]；**mock 测试专用覆盖**）与超时（ms，500–30000） |
 | `KEMONO_COOKIE` | 空（匿名） | 可选 Kemono 登录 Cookie；仅 env，只留在服务端；只在服务端请求 Kemono 主站/`kemono.{cr,su,party}` 及其子域时附带；不进 API/日志/镜像/仓库 |
-| `KEMONO_USER_AGENT`（或 `KEMONO_UA`） | 正常浏览器 UA | 可选覆盖 Kemono 请求 UA（默认内置浏览器 UA） |
+| `KEMONO_USER_AGENT`（或 `KEMONO_UA`） | 正常浏览器 UA | 可选覆盖 Kemono 请求 UA（默认内置浏览器 UA）；compose 已透传。若配置 `KEMONO_COOKIE`，须设为与抓 Cookie 的浏览器一致的 UA（clearance Cookie 与 UA/出口 IP 绑定） |
 | `KEMONO_BASE_URL` | `https://kemono.cr` | Kemono 站点/API 基础 URL；**仅测试/自建镜像**时指向本地 mock；生产保持默认 |
 | `KEMONO_FILE_BASE` | 同 `KEMONO_BASE_URL` | Kemono 媒体文件基础 URL；适配器拼 `${KEMONO_FILE_BASE}/data<file.path>`；**仅测试/自建文件域**时覆盖 |
 | `KEMONO_TIMEOUT_MS` / `KEMONO_IMAGE_TIMEOUT_MS` | `15000` / `30000` | Kemono JSON / 图片请求超时（ms） |
@@ -187,7 +187,7 @@ powershell -File scripts\build-image.ps1 -Multi -Push                    # Windo
 9. 建议：端口只在内网/可信网段开放；不要直接把 8686 做公网端口映射（见下方「反向代理 / HTTPS / 大文件」与「安全说明」）。
 10. **订阅来源（可选）**：
     - Pixiv：NAS/容器需要能出网访问 `www.pixiv.net`、`i.pximg.net`（443）。公开作品匿名可读；如需 R-18/受限内容或更稳定的访问，可在 `.env` 增加 `PIXIV_COOKIE=...`（compose 已透传），或把 JSON `{"cookie":"..."}` 放到数据卷的 `pixiv-credentials.json` 并 `chmod 600`（容器内 `/data/pixiv-credentials.json`）。不配置也能添加订阅和浏览公开作品，受限错误会明确返回 `auth_required`。
-    - Kemono：NAS/容器需要能出网访问 `kemono.cr` 及媒体域 `n*.kemono.cr`（443；如启用镜像域则为其对应域）。公开内容匿名可读；如遇 Cloudflare/访问策略限制，可在 `.env` 增加 `KEMONO_COOKIE=...`（compose 已透传），仅支持环境变量（本轮不读文件）。不配置也能添加订阅和浏览公开内容，被拦截返回 `cloudflare_blocked`。
+    - Kemono：NAS/容器需要能出网访问 `kemono.cr` 及媒体域 `n*.kemono.cr`（443；如启用镜像域则为其对应域）。公开内容匿名可读；如遇 Cloudflare/DDoS-Guard 访问策略限制，可在 `.env` 增加 `KEMONO_COOKIE=...` 与 `KEMONO_USER_AGENT=...`（compose 已透传；UA 必须与抓 Cookie 的浏览器一致，出口 IP 尽量一致），仅支持环境变量（本轮不读文件）；改完 `.env` 后执行 `docker compose up -d --force-recreate`（`restart` 不会重新读取 env）。不配置也能添加订阅和浏览公开内容，被拦截返回 `cloudflare_blocked`。
     - 所有 Cookie 只留在服务端，不会出现在 API/WebUI/日志/镜像/仓库里；不要提交 `.env` 或凭证文件。
 
 ### 部署要点
