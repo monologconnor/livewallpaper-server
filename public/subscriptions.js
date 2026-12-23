@@ -1,8 +1,9 @@
 'use strict';
 
-// Pixiv 用户订阅源 WebUI（原生 JS；配合 app.js 的 state/apiFetch/$/el/appendQueryParams）。
-// 说明：喜欢 = 保存到当前 Profile 壁纸库（本地落盘），不写 Pixiv 收藏；缩略图/头像全部走服务端代理，
-// 浏览器不直连 Pixiv、不接触 Cookie；R-18 卡片默认不加载封面，用户点击「显示封面」后才请求带 includeR18=1 的 URL。
+// 多来源订阅 WebUI（Pixiv 用户 + Kemono 创作者；原生 JS；配合 app.js 的 state/apiFetch/$/el/appendQueryParams）。
+// 说明：喜欢 = 保存到当前 Profile 壁纸库（本地落盘），不写来源站点收藏；缩略图/头像全部走服务端代理，
+// 浏览器不直连上游、不接触 Cookie；R-18 卡片默认不加载封面，用户点击「显示封面」后才请求带 includeR18=1 的 URL。
+// 来源名称/识别/支持的服务全部来自服务端 /api/sources 与 /api/subscriptions/parse，不在 UI 写死来源列表。
 
 const subState = {
   items: [],
@@ -25,6 +26,10 @@ const subState = {
   reveal: new Set(),
   addBusy: false,
   refreshBusy: false,
+  /** 输入解析结果（POST /api/subscriptions/parse）：{ok, source, serviceName, target} 或 {ok:false, code} */
+  detected: null,
+  parseSeq: 0,
+  parseTimer: 0,
   /** @type {Map<string, any>} sourceId -> 最近一次保存任务（public job） */
   workJobs: new Map(),
   /** @type {Map<string, string>} sourceId -> 'posting'（POST like 进行中） */
@@ -36,22 +41,64 @@ const subState = {
 };
 
 const SUB_LABELS = {
-  auth_required: '需要 Pixiv 登录凭证',
-  invalid_target: 'Pixiv 用户 ID 或主页链接格式不正确',
+  auth_required: '需要来源站点的登录凭证（请在服务端配置 PIXIV_COOKIE 或 KEMONO_COOKIE）',
+  invalid_target: '订阅链接或 ID 格式不正确',
+  invalid_post_url: '这是帖子链接；请填写创作者主页链接（或 service:userId）',
+  unsupported_service: '不支持的 Kemono 服务',
   user_not_found: '未找到该 Pixiv 用户',
+  creator_not_found: '未找到该 Kemono 创作者',
   already_subscribed: '已订阅该用户',
-  source_unavailable: '服务端未启用 Pixiv 订阅源',
-  rate_limited: 'Pixiv 请求过于频繁，请稍后重试',
+  source_unavailable: '服务端未启用该订阅来源',
+  rate_limited: '来源站点请求过于频繁，请稍后重试',
   download_failed: '保存失败',
   disk_full: '磁盘空间不足，保存失败',
   no_library_root: '当前 Profile 没有可用的壁纸库（roots）',
+  library_root_missing: '当前 Profile 的第一个壁纸库不存在',
+  library_root_not_writable: '当前 Profile 的第一个壁纸库不可写',
   work_not_found: '作品不存在或已删除',
   unsupported_work: '该作品暂不支持保存',
+  too_many_pages: '作品页数超过保存上限',
   work_dir_conflict: '目标目录已有其它作品，未覆盖',
-  upstream_timeout: 'Pixiv 请求超时，请稍后重试',
-  upstream_error: 'Pixiv 上游错误，请稍后重试',
+  upstream_timeout: '来源站点请求超时，请稍后重试',
+  upstream_error: '来源站点上游错误，请稍后重试',
+  upstream_unreachable: '无法连接来源站点（请检查 NAS 出网/DNS）',
+  upstream_bad_response: '来源站点响应格式异常',
+  upstream_forbidden: '来源站点拒绝访问（可检查 Cookie/防盗链）',
+  cloudflare_blocked: 'Kemono 被 Cloudflare/访问策略拦截（可在服务端配置 KEMONO_COOKIE 或稍后重试）',
   save_queue_full: '保存队列已满，请稍后再试',
+  subscription_disabled: '订阅已停用且尚无缓存',
 };
+
+const UNSUPPORTED_REASON_LABELS = {
+  ugoira: '暂不支持保存动图（ugoira）',
+  video_only: '暂不支持纯视频帖子',
+  non_image_only: '暂不支持非图片帖子',
+  unsupported_attachment: '暂不支持该附件类型',
+  incomplete_pages: '页面不完整，暂不可保存',
+  pages_unavailable: '页面不可用',
+  too_many_pages: '页数超过保存上限',
+  unknown: '暂不支持保存',
+};
+
+function unsupportedReasonText(work) {
+  return UNSUPPORTED_REASON_LABELS[work?.unsupportedReason] || UNSUPPORTED_REASON_LABELS.unknown;
+}
+
+function subSourceBadgeText(source, serviceName, service) {
+  if (source === 'kemono') return `Kemono · ${serviceName || service || 'Patreon'}`;
+  if (source === 'pixiv') return 'Pixiv';
+  return source || '订阅源';
+}
+
+function subSourceBadge(source, serviceName, service, extraClass = '') {
+  return el('span', { className: `sub-source-badge${extraClass ? ` ${extraClass}` : ''}`, text: subSourceBadgeText(source, serviceName, service) });
+}
+
+function subTargetText(sub) {
+  if (!sub) return '';
+  if ((sub.source || 'pixiv') === 'kemono') return `${sub.serviceName || sub.service || 'patreon'} · ${sub.userId || sub.target}`;
+  return `@${sub.target}`;
+}
 
 function subErrorMessage(err) {
   if (!err) return '操作失败';
@@ -64,7 +111,7 @@ function subErrorMessage(err) {
 
 function subDisplayName(sub) {
   if (!sub) return '';
-  return sub.name || sub.displayName || `Pixiv 用户 ${sub.target || ''}`;
+  return sub.name || sub.displayName || `${sub.sourceName || sub.source || '订阅'} 用户 ${sub.target || ''}`;
 }
 
 function subAvatar(sub, extraClass = '') {
@@ -102,7 +149,7 @@ function updateSubCounts() {
 
 function renderSubEmptyMain(message) {
   const empty = $('sub-works-empty');
-  empty.textContent = message || '添加并选择一个 Pixiv 用户订阅后，在这里浏览作品。';
+  empty.textContent = message || '添加并选择一个订阅后，在这里浏览作品。';
   empty.hidden = false;
   const detail = $('sub-detail');
   detail.hidden = true;
@@ -118,8 +165,11 @@ function renderSubList() {
     const mainBtn = el('button', { type: 'button', className: 'sub-row-main', 'aria-pressed': active ? 'true' : 'false' }, [
       subAvatar(sub),
       el('span', { className: 'sub-row-info' }, [
-        el('span', { className: 'sub-row-name', text: subDisplayName(sub) }),
-        el('span', { className: 'sub-row-sub', text: `@${sub.target}${sub.name && sub.displayName ? ` · ${sub.displayName}` : ''}` }),
+        el('span', { className: 'sub-row-title-line' }, [
+          subSourceBadge(sub.source, sub.serviceName, sub.service, 'small'),
+          el('span', { className: 'sub-row-name', text: subDisplayName(sub) }),
+        ]),
+        el('span', { className: 'sub-row-sub', text: `${subTargetText(sub)}${sub.name && sub.displayName ? ` · ${sub.displayName}` : ''}` }),
         el('span', { className: `sub-row-status${sub.lastError ? ' error' : ''}`, text: subStatusText(sub) }),
       ]),
     ]);
@@ -166,7 +216,7 @@ async function loadSubscriptions() {
     if (!subState.activeId) {
       subState.workLoadToken += 1;
       subState.works = { items: [], total: 0, page: 1, pageSize: 24, hasMore: false, loading: false, error: null, subscription: null, r18Count: 0, stale: false };
-      renderSubEmptyMain(subState.items.length > 0 ? '选择左侧订阅查看作品' : '添加一个 Pixiv 用户订阅后，在这里浏览作品。');
+      renderSubEmptyMain(subState.items.length > 0 ? '选择左侧订阅查看作品' : '添加一个订阅后，在这里浏览作品。');
     } else if (!subState.works.loading) {
       await loadSubWorks({ reset: true });
     }
@@ -201,9 +251,13 @@ function resetSubscriptionsUi() {
   subState.likeErrors.clear();
   subState.addBusy = false;
   subState.refreshBusy = false;
+  subState.detected = null;
+  subState.parseSeq += 1;
+  clearTimeout(subState.parseTimer);
+  if ($('sub-detected')) { $('sub-detected').hidden = true; $('sub-detected').textContent = ''; }
   if ($('sub-ul')) $('sub-ul').textContent = '';
   if ($('sub-detail')) { $('sub-detail').hidden = true; $('sub-detail').textContent = ''; }
-  if ($('sub-works-empty')) { $('sub-works-empty').hidden = false; $('sub-works-empty').textContent = '添加并选择一个 Pixiv 用户订阅后，在这里浏览作品。'; }
+  if ($('sub-works-empty')) { $('sub-works-empty').hidden = false; $('sub-works-empty').textContent = '添加并选择一个订阅后，在这里浏览作品。'; }
   updateSubCounts();
 }
 
@@ -289,8 +343,8 @@ function renderSubDetail() {
     el('div', { className: 'sub-head-main' }, [
       subAvatar(sub),
       el('div', { className: 'sub-head-title' }, [
-        el('h3', { text: subDisplayName(sub) }),
-        el('div', { className: 'sub-head-sub', text: `@${sub.target}${sub.displayName ? ` · ${sub.displayName}` : ''} · ${subStatusText(sub)}` }),
+        el('h3', {}, [subSourceBadge(sub.source, sub.serviceName, sub.service, 'small'), ' ', subDisplayName(sub)]),
+        el('div', { className: 'sub-head-sub', text: `${subTargetText(sub)}${sub.displayName ? ` · ${sub.displayName}` : ''} · ${subStatusText(sub)}` }),
       ]),
     ]),
     el('div', { className: 'sub-head-actions' }, [
@@ -310,8 +364,10 @@ function renderSubDetail() {
   ]);
   detail.appendChild(head);
 
-  if (subState.sourceStatus && subState.sourceStatus.pixiv && subState.sourceStatus.pixiv.available === false) {
-    detail.appendChild(subBanner('服务端尚未启用 Pixiv 订阅源，请检查服务端配置。'));
+  const activeSource = sub.source || 'pixiv';
+  const activeStatus = subState.sourceStatus ? subState.sourceStatus[activeSource] : null;
+  if (activeStatus && activeStatus.available === false) {
+    detail.appendChild(subBanner(`服务端尚未启用 ${sub.sourceName || activeSource} 订阅源，请检查服务端配置。`));
   }
   if (sub.lastError) {
     detail.appendChild(subBanner(`同步失败：${subErrorMessage({ code: sub.lastError.code, message: sub.lastError.message })}${sub.lastError.code ? `（${sub.lastError.code}）` : ''}`, { retry: () => refreshActiveSubscription().catch(reportError) }));
@@ -321,7 +377,7 @@ function renderSubDetail() {
     detail.appendChild(subBanner(`加载作品失败：${subErrorMessage({ code: w.error.code, message: w.error.message })}`, { retry: () => loadSubWorks({ reset: true }).catch(reportError) }));
   }
   if (w.stale && !w.error) {
-    detail.appendChild(subBanner('当前显示的是缓存的旧作品列表（Pixiv 暂时不可达或限流），可稍后点「刷新作品」。', { info: true }));
+    detail.appendChild(subBanner('当前显示的是缓存的旧作品列表（上游暂时不可达或限流），可稍后点「刷新作品」。', { info: true }));
   }
 
   if (w.loading && w.items.length === 0) {
@@ -331,7 +387,7 @@ function renderSubDetail() {
   if (w.items.length === 0) {
     const box = el('div', { className: 'sub-empty-box' }, [
       el('div', { text: sub.lastError ? '暂时无法读取该用户的作品' : '该用户暂无可显示的作品' }),
-      el('div', { className: 'sub-head-sub', text: sub.lastError ? '请按上方提示重试或检查服务端 Pixiv 登录配置' : '可能尚未同步，或该用户没有公开的插画/漫画作品。' }),
+      el('div', { className: 'sub-head-sub', text: sub.lastError ? '请按上方提示重试，或检查服务端该来源的配置。' : '可能尚未同步，或该创作者没有公开的可用作品。' }),
     ]);
     detail.appendChild(box);
     return;
@@ -362,7 +418,7 @@ function getWorkUiState(work) {
     return { kind: 'saved', label: work.inLibrary === false ? '已保存 · 刷新库中' : '✓ 已喜欢 · 已落盘', disabled: true, progress: work.progress || null, error: null };
   }
   if (work.supported === false) {
-    return { kind: 'unsupported', label: work.unsupportedReason === 'ugoira' ? '暂不支持保存动图' : '页面不完整，暂不可保存', disabled: true, progress: null, error: null };
+    return { kind: 'unsupported', label: '不支持保存', disabled: true, progress: null, error: null, title: unsupportedReasonText(work) };
   }
   let job = subState.workJobs.get(sid) || null;
   if (!job && (work.saveState === 'queued' || work.saveState === 'downloading' || work.saveState === 'failed')) {
@@ -399,7 +455,8 @@ function updateSubCardState(sourceId) {
     btn.disabled = ui.disabled;
     btn.classList.toggle('saved', ui.kind === 'saved');
     btn.classList.toggle('failed', ui.kind === 'failed');
-    btn.setAttribute('aria-label', `${ui.label}：${work.title}`);
+    btn.title = ui.kind === 'unsupported' ? (ui.title || '暂不支持保存') : '';
+    btn.setAttribute('aria-label', `${ui.label}${ui.title ? `（${ui.title}）` : ''}：${work.title}`);
   }
   if (errBox) {
     if (ui.error) {
@@ -428,8 +485,17 @@ function renderSubCard(work) {
   const r18 = work.isR18 === true;
   const revealed = !r18 || subState.reveal.has(work.sourceId);
   const card = el('article', { className: 'sub-card', dataset: { sourceId: work.sourceId } });
-  const thumb = el('div', { className: `sub-thumb${revealed ? '' : ' locked'}` });
-  if (revealed && work.thumbUrl) {
+  const unsupported = work.supported === false;
+  const thumb = el('div', { className: `sub-thumb${!unsupported && !revealed ? ' locked' : ''}` });
+  if (unsupported) {
+    // 不支持保存的作品（纯视频/非图片附件/空帖/超页数）：中性占位，不请求缩略图/不显示 R-18 揭示按钮
+    const ph = el('div', { className: 'sub-thumb-placeholder' }, [
+      el('span', { text: '暂不支持此作品类型' }),
+      el('span', { className: 'unsupported-reason', text: unsupportedReasonText(work) }),
+    ]);
+    thumb.appendChild(ph);
+    if (r18) thumb.appendChild(el('span', { className: 'sub-thumb-badge r18', text: 'R-18' }));
+  } else if (revealed && work.thumbUrl) {
     const img = el('img', { src: proxySubUrl(work.thumbUrl), alt: r18 ? 'R-18 内容' : (work.title || ''), loading: 'lazy', decoding: 'async' });
     img.addEventListener('error', () => {
       img.replaceWith(el('div', { className: 'sub-loading', text: '缩略图加载失败' }));
@@ -448,11 +514,13 @@ function renderSubCard(work) {
   } else {
     thumb.appendChild(el('div', { className: 'sub-loading', text: '暂无封面' }));
   }
-  if (revealed) {
-    if (r18) thumb.appendChild(el('span', { className: 'sub-thumb-badge r18', text: 'R-18' }));
-    else thumb.appendChild(el('span', { className: 'sub-thumb-badge', text: work.workType === 'manga' ? '漫画' : '插画' }));
+  if (!unsupported) {
+    if (revealed) {
+      if (r18) thumb.appendChild(el('span', { className: 'sub-thumb-badge r18', text: 'R-18' }));
+      else thumb.appendChild(el('span', { className: 'sub-thumb-badge', text: work.workType === 'manga' ? '漫画' : work.source === 'kemono' ? 'Kemono' : '插画' }));
+    }
+    if (Number(work.pageCount) > 0) thumb.appendChild(el('span', { className: 'sub-thumb-pages', text: `×${work.pageCount}`, title: `共 ${work.pageCount} 页` }));
   }
-  if (Number(work.pageCount) > 0) thumb.appendChild(el('span', { className: 'sub-thumb-pages', text: `×${work.pageCount}`, title: `共 ${work.pageCount} 页` }));
   const savedBadge = el('span', { className: 'sub-thumb-saved', text: '已保存' });
   savedBadge.hidden = !(work.saved || work.saveState === 'saved');
   thumb.appendChild(savedBadge);
@@ -461,7 +529,7 @@ function renderSubCard(work) {
   const metaBits = [];
   if (work.author) metaBits.push(work.author);
   if (Number(work.pageCount) > 0) metaBits.push(`${work.pageCount} 页`);
-  const meta = el('div', { className: 'sub-card-meta' }, [el('span', { text: metaBits.join(' · ') })]);
+  const meta = el('div', { className: 'sub-card-meta' }, [subSourceBadge(work.source, work.serviceName, work.service, 'small'), el('span', { text: metaBits.join(' · ') })]);
   if (work.sourceUrl) {
     const link = el('a', { href: work.sourceUrl, target: '_blank', rel: 'noopener noreferrer', text: '原作品页' });
     meta.appendChild(link);
@@ -485,7 +553,8 @@ function renderSubCard(work) {
   btn.disabled = ui.disabled;
   btn.classList.toggle('saved', ui.kind === 'saved');
   btn.classList.toggle('failed', ui.kind === 'failed');
-  btn.setAttribute('aria-label', `${ui.label}：${work.title || work.sourceId}`);
+  btn.title = ui.kind === 'unsupported' ? (ui.title || '暂不支持保存') : '';
+  btn.setAttribute('aria-label', `${ui.label}${ui.title ? `（${ui.title}）` : ''}：${work.title || work.sourceId}`);
   if (ui.error) {
     errBox.hidden = false;
     errBox.textContent = subErrorMessage(ui.error);
@@ -509,7 +578,7 @@ function markWorkSaved(sourceId, result) {
   work.progress = result?.progress || (pageCount > 0 ? { done: pageCount, total: pageCount } : work.progress || null);
   work.error = null;
   work.savedAt = work.savedAt || new Date().toISOString();
-  work.workId = result?.workId || work.workId || `pixiv:${sourceId}`;
+  work.workId = result?.workId || work.workId || `${work.source || 'pixiv'}:${sourceId}`;
   subState.workJobs.delete(sourceId);
   subState.likeErrors.delete(sourceId);
 }
@@ -561,7 +630,7 @@ async function likeWork(subId, work) {
     const e = { code: err.code || '', message: err.message || '保存失败' };
     subState.likeErrors.set(sourceId, e);
     updateSubCardState(sourceId);
-    if (err.code === 'auth_required') toast('受限/R-18 内容需要 Pixiv 登录凭证：请在 NAS 服务端配置 PIXIV_COOKIE 或凭证文件。', 'error');
+    if (err.code === 'auth_required' || err.code === 'cloudflare_blocked') toast('受限内容/来源站点需要凭证或访问策略允许：请在 NAS 服务端检查对应来源 Cookie（PIXIV_COOKIE / KEMONO_COOKIE）。', 'error');
     else if (err.code === 'no_library_root') toast('当前 Profile 没有配置壁纸库（roots），请先在「设置」里添加壁纸库。', 'error');
     else toast(`保存失败：${subErrorMessage(e)}`, 'error');
   }
@@ -626,6 +695,32 @@ function startSaveJobPolling(subId, jobId, sourceId, profile) {
   subState.jobTimers.set(jobId, timer);
 }
 
+async function detectSubscriptionInput() {
+  const raw = $('sub-target').value.trim();
+  const box = $('sub-detected');
+  const seq = ++subState.parseSeq;
+  if (!raw) {
+    subState.detected = null;
+    box.hidden = true;
+    box.textContent = '';
+    return;
+  }
+  try {
+    const res = await apiFetch('/api/subscriptions/parse', { method: 'POST', body: { input: raw } });
+    if (seq !== subState.parseSeq) return;
+    subState.detected = { ok: true, input: raw, ...res };
+    box.hidden = false;
+    box.className = 'sub-detected ok';
+    box.textContent = `识别为：${res.source === 'kemono' ? `Kemono · ${res.serviceName || res.service || 'Patreon'}` : (res.displayName || res.sourceName || 'Pixiv')}${res.target ? `（${res.target}）` : ''}`;
+  } catch (err) {
+    if (seq !== subState.parseSeq) return;
+    subState.detected = { ok: false, input: raw, code: err.code || '' };
+    box.hidden = false;
+    box.className = 'sub-detected error';
+    box.textContent = subErrorMessage(err);
+  }
+}
+
 async function addSubscriptionFromForm() {
   if (subState.addBusy) return;
   const target = $('sub-target').value.trim();
@@ -633,7 +728,7 @@ async function addSubscriptionFromForm() {
   const errBox = $('sub-add-error');
   errBox.hidden = true;
   errBox.textContent = '';
-  if (!target) { errBox.textContent = '请输入 Pixiv 用户 ID 或用户主页链接'; errBox.hidden = false; $('sub-target').focus(); return; }
+  if (!target) { errBox.textContent = '请输入订阅链接或 ID（Pixiv 用户或 Kemono 创作者）'; errBox.hidden = false; $('sub-target').focus(); return; }
   if (note.length > 40) { errBox.textContent = '备注名不能超过 40 个字符'; errBox.hidden = false; return; }
   subState.addBusy = true;
   const btn = $('btn-sub-add');
@@ -641,11 +736,15 @@ async function addSubscriptionFromForm() {
   btn.disabled = true;
   btn.textContent = '添加中…';
   try {
-    const body = { source: 'pixiv', target };
+    // 交给服务端 /api/subscriptions/parse 同款识别逻辑（自动识别 Pixiv / Kemono）
+    const body = { input: target };
     if (note) body.name = note;
     const res = await apiFetch('/api/subscriptions', { method: 'POST', body });
     $('sub-target').value = '';
     $('sub-note').value = '';
+    $('sub-detected').hidden = true;
+    $('sub-detected').textContent = '';
+    subState.detected = null;
     if (res?.subscription?.id) {
       subState.activeId = res.subscription.id;
       subState.reveal.clear();
@@ -698,7 +797,7 @@ async function toggleSubscription(sub, enabled) {
 
 async function deleteSubscription(sub) {
   const name = subDisplayName(sub);
-  if (!window.confirm(`删除订阅「${name}」？\n将停止同步该 Pixiv 用户；已喜欢并落盘到壁纸库的作品不会删除。`)) return;
+  if (!window.confirm(`删除订阅「${name}」？\n将停止同步该订阅；已喜欢并落盘到壁纸库的作品不会删除。`)) return;
   try {
     await apiFetch(`/api/subscriptions/${encodeURIComponent(sub.id)}`, { method: 'DELETE' });
     clearSubPollTimers();
@@ -751,6 +850,14 @@ function bindSubscriptionEvents() {
     form.addEventListener('submit', (event) => {
       event.preventDefault();
       addSubscriptionFromForm().catch(reportError);
+    });
+  }
+  const targetInput = $('sub-target');
+  if (targetInput) {
+    targetInput.addEventListener('input', () => {
+      clearTimeout(subState.parseTimer);
+      if (!targetInput.value.trim()) { detectSubscriptionInput().catch(() => {}); return; }
+      subState.parseTimer = setTimeout(() => { detectSubscriptionInput().catch(() => {}); }, 320);
     });
   }
 }

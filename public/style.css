@@ -1352,6 +1352,24 @@ main {
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  flex: 1;
+}
+
+.sub-row-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sub-row-title-line .sub-row-name {
+  flex: 1;
+  min-width: 0;
+}
+
+.sub-row-title-line .sub-source-badge {
+  align-self: center;
+  flex: none;
 }
 
 .sub-row-name {
@@ -1714,4 +1732,66 @@ main {
     position: static;
     max-height: none;
   }
+}
+
+
+/* ---------------------------------------------------------------- 多来源订阅（Pixiv / Kemono） */
+
+.sub-source-badge {
+  display: inline-block;
+  align-self: flex-start;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-accent-tint);
+  border: 1px solid var(--border-accent);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.sub-source-badge.small {
+  font-size: 10px;
+  padding: 0 5px;
+  line-height: 1.6;
+}
+
+.sub-detected {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.sub-detected.ok {
+  color: var(--accent);
+}
+
+.sub-detected.error {
+  color: var(--text-critical);
+}
+
+.sub-card-meta .sub-source-badge {
+  flex: none;
+}
+
+.sub-thumb-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  height: 100%;
+  padding: 10px;
+  text-align: center;
+  background: var(--surface-card-hover);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.sub-thumb-placeholder .unsupported-reason {
+  color: var(--text-tertiary);
+  font-size: 11.5px;
 }
