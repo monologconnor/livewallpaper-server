@@ -33,6 +33,8 @@ services:
       # 配置 KEMONO_COOKIE 时请同时设置与浏览器一致的 KEMONO_USER_AGENT（或 KEMONO_UA）。
       KEMONO_USER_AGENT: "${KEMONO_USER_AGENT:-}"
       KEMONO_UA: "${KEMONO_UA:-}"
+      # 真实 API 无 NSFW 标记时默认按 R-18 锁定（安全默认）；设 0 关闭（无标记按 SFW）。
+      KEMONO_ASSUME_NSFW: "${KEMONO_ASSUME_NSFW:-}"
       # 可选：测试/自建镜像时覆盖 Kemono 上游；生产保持注释（默认 https://kemono.cr）
       # KEMONO_BASE_URL: "${KEMONO_BASE_URL:-https://kemono.cr}"
       # KEMONO_FILE_BASE: "${KEMONO_FILE_BASE:-https://kemono.cr}"
