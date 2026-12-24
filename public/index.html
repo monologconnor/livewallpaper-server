@@ -66,6 +66,13 @@
     <button id="btn-library-refresh-retry" class="btn" type="button">重试</button>
   </div>
 
+  <!-- R59.1：壁纸库更新提示改为顶栏下方 in-flow 提示行（普通文档流，不遮顶栏/首卡/队列抽屉；不依赖 popover 定位） -->
+  <div id="library-updated-toast" class="library-updated-toast" role="status" aria-live="polite" aria-atomic="true" hidden>
+    <span id="library-updated-text" class="library-updated-text"></span>
+    <button id="btn-library-updated-view" class="btn btn-primary library-updated-view" type="button">查看最新</button>
+    <button id="btn-library-updated-close" class="btn btn-ghost library-updated-close" type="button" aria-label="关闭壁纸库更新提示" title="关闭">×</button>
+  </div>
+
   <main>
     <!-- 壁纸网格 -->
     <section id="view-wallpapers" class="view" aria-label="壁纸列表">
@@ -342,12 +349,6 @@
   </dialog>
 
   <!-- R56：全局保存提示条（非模态 popover，不抢焦点；聚合连续保存；「查看」切到壁纸页并定位高亮） -->
-  <!-- R59：壁纸库外部更新提示条（非模态顶部居中；仅新增时提示，不抢焦点） -->
-  <div id="library-updated-toast" class="library-updated-toast" popover="manual" role="status" aria-live="polite" aria-atomic="true" hidden>
-    <span id="library-updated-text" class="library-updated-text"></span>
-    <button id="btn-library-updated-view" class="btn btn-primary library-updated-view" type="button">查看最新</button>
-    <button id="btn-library-updated-close" class="btn btn-ghost library-updated-close" type="button" aria-label="关闭壁纸库更新提示" title="关闭">×</button>
-  </div>
   <!-- R59：下载队列抽屉（非模态浮层；Esc/关闭按钮/遮罩点击关闭；不自动抢焦点） -->
   <div id="queue-panel" class="queue-panel" role="dialog" aria-modal="false" aria-labelledby="queue-title" hidden>
     <div class="queue-panel-head">

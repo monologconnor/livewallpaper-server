@@ -1014,7 +1014,10 @@ function renderPendingCard(w) {
   const pct = pendingPercent(w);
   const card = el('figure', { class: 'card pending-card', role: 'status', 'aria-live': 'polite', 'aria-label': `${title}，${status}，正在保存中`, dataset: { id: w.id, pendingJob: w.jobId || '' } });
   const thumb = el('div', { className: 'thumb pending-thumb' });
-  thumb.appendChild(el('div', { className: 'pending-icon', 'aria-hidden': 'true', text: '⏳' }));
+  // R59.1：纯内联 SVG 下载箭头 + CSS 旋转进度环（不依赖 emoji/特殊 Unicode 字体，避免 ▯ 豆腐块）
+  const pendingIcon = el('div', { className: 'pending-icon', 'aria-hidden': 'true' });
+  pendingIcon.innerHTML = '<svg viewBox="0 0 48 48" focusable="false" aria-hidden="true"><circle class="pending-ring" cx="24" cy="24" r="19"/><path class="pending-arrow" d="M24 12v20m0 0l-7.5-7.5M24 32l7.5-7.5M15 39h18"/></svg>';
+  thumb.appendChild(pendingIcon);
   thumb.appendChild(el('span', { className: 'badge badge-work', text: w.pendingState === 'queued' ? '排队中' : '下载中' }));
   if (w.hasArchives) thumb.appendChild(el('span', { className: 'pending-archive-badge', text: '含图包' }));
   thumb.appendChild(el('div', { className: 'pending-progress' }, [
@@ -1093,6 +1096,7 @@ function renderQueuePanel() {
 function openQueuePanel() {
   const panel = $('queue-panel'); const backdrop = $('queue-backdrop'); if (!panel) return;
   state.queue.open = true; panel.hidden = false; if (backdrop) backdrop.hidden = false;
+  document.body.classList.add('queue-panel-open');
   $('btn-queue')?.setAttribute('aria-expanded', 'true');
   renderQueuePanel();
   renderLibraryUpdatedToast();
@@ -1102,6 +1106,7 @@ function closeQueuePanel() {
   const panel = $('queue-panel'); const backdrop = $('queue-backdrop'); if (!panel) return;
   const wasOpen = state.queue.open;
   state.queue.open = false; panel.hidden = true; if (backdrop) backdrop.hidden = true;
+  document.body.classList.remove('queue-panel-open');
   $('btn-queue')?.setAttribute('aria-expanded', 'false');
   if (wasOpen) renderLibraryUpdatedToast();
 }
@@ -1193,12 +1198,9 @@ function renderLibraryUpdatedToast() {
   const st = state.updatedToast;
   const show = Number(st.count) > 0 && !state.queue.open;
   const text = $('library-updated-text');
-  if (!show) {
-    try { if (box.matches(':popover-open')) box.hidePopover(); } catch { /* ignore */ }
-    box.hidden = true; return;
-  }
+  if (!show) { box.hidden = true; return; }
   if (text) text.textContent = `壁纸库已更新：新增 ${st.count} 个壁纸`;
-  try { if (!box.matches(':popover-open')) box.showPopover(); } catch { /* ignore */ }
+  // R59.1：in-flow 提示行（位于顶栏/library-refresh-status 之后、main 之前）；不 popover、不 fixed，天然不遮顶栏与首卡
   box.hidden = false;
 }
 function showLibraryUpdatedToast(count) {
@@ -1497,6 +1499,12 @@ function renderSelectionBar() {
   const count = state.selected.size;
   $('selected-count').textContent = String(count);
   bar.hidden = count === 0;
+  document.body.classList.toggle('selection-mode', count > 0);
+  // R59.1：选择条实际高度（桌面/390 换行时不同）写入 CSS 变量，saved-toast 在选择模式上移到条上方不重叠
+  if (count > 0) {
+    const rect = bar.getBoundingClientRect();
+    if (rect.height > 0) document.documentElement.style.setProperty('--selection-bar-offset', `${Math.ceil(rect.height) + 16 + 12}px`);
+  }
   const del = $('btn-delete-selected');
   if (del) { del.textContent = `删除所选 (${count})`; del.disabled = count === 0; }
   if (count > 0) renderAddTargets();
