@@ -47,6 +47,9 @@
         </select>
       </label>
       <button id="btn-rescan" class="btn" type="button" title="重新扫描全部壁纸库">重新扫描</button>
+      <button id="btn-queue" class="btn queue-toggle" type="button" title="查看/管理壁纸下载队列" aria-label="下载队列" aria-expanded="false" aria-controls="queue-panel">
+        下载队列 <span id="queue-count" class="pill">0</span>
+      </button>
       <button id="btn-settings" class="btn" type="button">设置</button>
       <button id="btn-playlists" class="btn btn-primary" type="button">
         播放列表 <span id="playlist-count" class="pill">0</span>
@@ -123,6 +126,33 @@
     </section>
   </main>
 
+  <!-- R59：删除所选壁纸确认（不可恢复） -->
+  <dialog id="dlg-delete-wallpapers" class="dialog dialog-danger" aria-labelledby="delete-wallpapers-title">
+    <div class="dialog-body">
+      <h2 id="delete-wallpapers-title">删除所选壁纸？</h2>
+      <p id="delete-wallpapers-desc" class="dialog-tip"></p>
+      <p class="dialog-tip dialog-warning">删除后不可恢复；若包含订阅已保存作品，订阅中会恢复为未喜欢（可重新下载）。进行中的任务会先取消并清理临时文件。</p>
+      <p id="delete-wallpapers-error" class="dialog-error" hidden></p>
+      <div class="dialog-actions">
+        <button id="btn-delete-cancel" class="btn" type="button">取消</button>
+        <button id="btn-delete-confirm" class="btn btn-danger" type="button">确认删除</button>
+      </div>
+    </div>
+  </dialog>
+  <!-- R59：取消喜欢并清除确认 -->
+  <dialog id="dlg-unlike-clear" class="dialog dialog-danger" aria-labelledby="unlike-clear-title">
+    <div class="dialog-body">
+      <h2 id="unlike-clear-title">取消喜欢并清除？</h2>
+      <p id="unlike-clear-desc" class="dialog-tip"></p>
+      <p class="dialog-tip dialog-warning">将删除该作品已落盘的壁纸文件（不可恢复），订阅中恢复为未喜欢；之后可再次喜欢重新下载。若正在补全图包，会先取消并保留旧保存。</p>
+      <p id="unlike-clear-error" class="dialog-error" hidden></p>
+      <div class="dialog-actions">
+        <button id="btn-unlike-clear-cancel" class="btn" type="button">取消</button>
+        <button id="btn-unlike-clear-confirm" class="btn btn-danger" type="button">取消喜欢并清除</button>
+      </div>
+    </div>
+  </dialog>
+
   <!-- 多选后出现的批量操作条 -->
   <div id="selection-bar" class="selection-bar" hidden>
     <span>已选 <b id="selected-count">0</b> 张</span>
@@ -132,6 +162,7 @@
     </label>
     <button id="btn-add-selected" class="btn btn-primary" type="button">加入播放列表</button>
     <button id="btn-new-from-selected" class="btn" type="button">新建并加入</button>
+    <button id="btn-delete-selected" class="btn btn-danger" type="button">删除所选 (0)</button>
     <button id="btn-clear-selection" class="btn btn-ghost" type="button">取消选择</button>
   </div>
 
@@ -303,6 +334,7 @@
         </div>
         <div class="sub-work-action-buttons">
           <button id="btn-sub-work-repair" class="btn sub-repair-btn" type="button" aria-label="补全图包" hidden>补全图包</button>
+          <button id="btn-sub-work-unlike" class="btn btn-danger-soft sub-unlike-btn" type="button" aria-label="取消喜欢并清除" hidden>取消喜欢并清除</button>
           <button id="btn-sub-work-like" class="btn btn-primary sub-like-btn" type="button">喜欢该作品</button>
         </div>
       </div>
@@ -310,6 +342,32 @@
   </dialog>
 
   <!-- R56：全局保存提示条（非模态 popover，不抢焦点；聚合连续保存；「查看」切到壁纸页并定位高亮） -->
+  <!-- R59：壁纸库外部更新提示条（非模态顶部居中；仅新增时提示，不抢焦点） -->
+  <div id="library-updated-toast" class="library-updated-toast" popover="manual" role="status" aria-live="polite" aria-atomic="true" hidden>
+    <span id="library-updated-text" class="library-updated-text"></span>
+    <button id="btn-library-updated-view" class="btn btn-primary library-updated-view" type="button">查看最新</button>
+    <button id="btn-library-updated-close" class="btn btn-ghost library-updated-close" type="button" aria-label="关闭壁纸库更新提示" title="关闭">×</button>
+  </div>
+  <!-- R59：下载队列抽屉（非模态浮层；Esc/关闭按钮/遮罩点击关闭；不自动抢焦点） -->
+  <div id="queue-panel" class="queue-panel" role="dialog" aria-modal="false" aria-labelledby="queue-title" hidden>
+    <div class="queue-panel-head">
+      <div>
+        <h2 id="queue-title">下载队列</h2>
+        <div id="queue-summary" class="queue-summary">正在下载 0 · 排队 0</div>
+      </div>
+      <button id="btn-queue-close" class="btn btn-ghost queue-close" type="button" aria-label="关闭下载队列" title="关闭">×</button>
+    </div>
+    <div id="queue-list" class="queue-list"></div>
+    <div id="queue-recent-wrap" class="queue-recent-wrap" hidden>
+      <h3>最近失败 / 已取消</h3>
+      <div id="queue-recent" class="queue-recent"></div>
+    </div>
+    <div class="queue-panel-foot">
+      <span id="queue-limit" class="queue-limit"></span>
+      <button id="btn-queue-cancel-all" class="btn btn-danger-soft" type="button">取消全部排队</button>
+    </div>
+  </div>
+  <div id="queue-backdrop" class="queue-backdrop" hidden></div>
   <div id="saved-toast" class="saved-toast" popover="manual" role="status" aria-live="polite" aria-atomic="true" hidden>
     <span id="saved-toast-text" class="saved-toast-text"></span>
     <button id="btn-saved-toast-view" class="btn btn-primary saved-toast-view" type="button">查看</button>

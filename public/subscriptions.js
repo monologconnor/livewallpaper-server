@@ -46,6 +46,8 @@ const subState = {
   preview: { open: false, subId: null, work: null, index: 0, loadSeq: 0, opener: null, loading: false, error: null },
   /** R56：sourceId -> 标题（保存任务完成时即使已切走列表，也能给出「已落盘到壁纸库：标题」） */
   workTitles: new Map(),
+  /** R59：取消喜欢并清除确认/进行中状态 */
+  unlikeClear: { busy: false, target: null },
 };
 
 const SUB_LABELS = {
@@ -291,6 +293,7 @@ function resetSubscriptionsUi() {
   subState.pending.clear();
   subState.likeErrors.clear();
   subState.workTitles.clear();
+  subState.unlikeClear = { busy: false, target: null };
   subState.addBusy = false;
   subState.refreshBusy = false;
   subState.detected = null;
@@ -606,6 +609,90 @@ function repairUiInfo(work) {
   return { visible, error: activeRepair ? null : error, activeRepair };
 }
 
+/** R59：已保存作品是否显示「取消喜欢并清除」（活动 repair/保存中禁用或隐藏；不干扰已保存主按钮） */
+function unlikeUiInfo(work) {
+  const sid = work.sourceId;
+  const job = subState.workJobs.get(sid) || null;
+  const activeRepair = (job && job.repair === true && (job.status === 'queued' || job.status === 'running')) || work.repairing === true;
+  const busyBusy = subState.pending.get(sid) === 'posting' || subState.unlikeClear.busy === true;
+  const visible = work.saved === true && !activeRepair && !busyBusy;
+  return { visible, activeRepair };
+}
+
+function openUnlikeClearDialog(subId, work) {
+  if (!subId || !work || work.saved !== true) return;
+  if (subState.unlikeClear.busy) return;
+  const dlg = $('dlg-unlike-clear'); if (!dlg) return;
+  subState.unlikeClear.target = { subId, sourceId: work.sourceId, title: work.title || `作品 ${work.sourceId}` };
+  if ($('unlike-clear-desc')) $('unlike-clear-desc').textContent = `将取消喜欢并清除「${work.title || `作品 ${work.sourceId}`}」已落盘的壁纸文件。`;
+  const err = $('unlike-clear-error'); if (err) { err.hidden = true; err.textContent = ''; }
+  const btn = $('btn-unlike-clear-confirm'); if (btn) { btn.disabled = false; btn.textContent = '取消喜欢并清除'; }
+  if (!dlg.open) dlg.showModal();
+}
+
+function applyUnsavedToWork(work) {
+  if (!work) return;
+  work.saved = false;
+  work.liked = false;
+  work.inLibrary = false;
+  work.saveState = 'not_saved';
+  work.savedAt = null;
+  work.savedWorkId = null;
+  work.error = null;
+  work.progress = null;
+  work.needsArchiveRepair = false;
+  work.repairing = false;
+  work.repairError = null;
+  work.archiveIncluded = false;
+}
+
+async function confirmUnlikeClear() {
+  if (subState.unlikeClear.busy) return;
+  const target = subState.unlikeClear.target;
+  if (!target) return;
+  const profile = state.profile;
+  const btn = $('btn-unlike-clear-confirm'); const errBox = $('unlike-clear-error');
+  subState.unlikeClear.busy = true;
+  if (btn) { btn.disabled = true; btn.textContent = '清除中…'; }
+  if (errBox) { errBox.hidden = true; errBox.textContent = ''; }
+  try {
+    const res = await apiFetch(`/api/subscriptions/${encodeURIComponent(target.subId)}/works/${encodeURIComponent(target.sourceId)}/save`, { method: 'DELETE' });
+    if (profile !== state.profile) return;
+    const work = subState.works.items.find((w) => String(w.sourceId) === String(target.sourceId));
+    const wasRepairKeep = res && res.action === 'canceled' && res.cleared === false;
+    if (work) {
+      if (wasRepairKeep) {
+        work.repairing = false;
+        work.repairError = null;
+        // 旧保存仍在（saved 保持 true/needsArchiveRepair 由后端/旧 work.json 决定）
+        if (work.archiveIncluded === true) work.needsArchiveRepair = false;
+      } else {
+        applyUnsavedToWork(work);
+      }
+      subState.workJobs.delete(target.sourceId);
+      subState.likeErrors.delete(target.sourceId);
+      subState.pending.delete(target.sourceId);
+    }
+    const dlg = $('dlg-unlike-clear'); if (dlg && dlg.open) dlg.close();
+    subState.unlikeClear.target = null;
+    if (work) updateSubCardState(work.sourceId);
+    if (subState.preview.open && subState.preview.work && String(subState.preview.work.sourceId) === String(target.sourceId)) updateSubPreviewLike();
+    if (!subState.works.loading) renderSubDetail();
+    toast(wasRepairKeep ? '已取消补全图包，旧保存作品仍保留' : '已取消喜欢并清除', 'ok');
+    if (typeof refreshLibraryPreservingView === 'function') { try { await refreshLibraryPreservingView(); } catch { /* 主库稍后轮询同步 */ } }
+    if (typeof pollQueue === 'function') pollQueue().catch(() => {});
+  } catch (err) {
+    if (profile === state.profile) {
+      const e = { code: err?.code || '', message: err?.message || '请稍后重试' };
+      if (errBox) { errBox.hidden = false; errBox.textContent = `取消喜欢并清除失败：${e.message}`; }
+      toast(`取消喜欢并清除失败：${e.message}`, 'error');
+    }
+  } finally {
+    subState.unlikeClear.busy = false;
+    if (btn) { btn.disabled = false; btn.textContent = '取消喜欢并清除'; }
+  }
+}
+
 function updateSubCardState(sourceId) {
   const card = $('sub-detail')?.querySelector(`.sub-card[data-source-id="${sourceId}"]`);
   if (!card) return;
@@ -655,6 +742,15 @@ function updateSubCardState(sourceId) {
       prog.textContent = '';
     }
   }
+  const unlikeBtn = card.querySelector('.sub-unlike-btn');
+  if (unlikeBtn) {
+    const u = unlikeUiInfo(work);
+    unlikeBtn.hidden = !(u.visible && ui.kind === 'saved');
+    unlikeBtn.disabled = !u.visible || subState.unlikeClear.busy;
+    unlikeBtn.textContent = '取消喜欢并清除';
+    unlikeBtn.setAttribute('aria-label', `取消喜欢并清除：${work.title || work.sourceId}`);
+    unlikeBtn.title = '删除该作品已落盘的文件（不可恢复），订阅恢复未喜欢；之后可重新下载';
+  }
   const savedBadge = card.querySelector('.sub-thumb-saved');
   if (savedBadge) savedBadge.hidden = !(work.saved || work.saveState === 'saved');
   updateSubPreviewLike();
@@ -689,6 +785,13 @@ function updateSubPreviewLike() {
     repairBtn.textContent = '补全图包';
     repairBtn.setAttribute('aria-label', `补全图包：${work.title || work.sourceId}`);
     repairBtn.title = '重新下载该帖的 zip/cbz 图包并补全图片页（旧作品保留到新目录完整后替换）';
+  }
+  const unlikeBtn = $('btn-sub-work-unlike');
+  if (unlikeBtn) {
+    const u = unlikeUiInfo(work);
+    unlikeBtn.hidden = !(u.visible && ui.kind === 'saved');
+    unlikeBtn.disabled = !u.visible || subState.unlikeClear.busy;
+    unlikeBtn.setAttribute('aria-label', `取消喜欢并清除：${work.title || work.sourceId}`);
   }
   const errBox = $('sub-work-like-error');
   const shownError = ui.error || repairInfo.error;
@@ -963,6 +1066,11 @@ function bindSubWorkModalEvents() {
     const p = subState.preview;
     if (p.open && p.work) repairWork(p.subId, p.work).catch(reportError);
   });
+  const unlikeBtn = $('btn-sub-work-unlike');
+  if (unlikeBtn) unlikeBtn.addEventListener('click', () => {
+    const p = subState.preview;
+    if (p.open && p.work) openUnlikeClearDialog(p.subId, p.work);
+  });
 }
 
 function renderSubCard(work) {
@@ -1057,7 +1165,12 @@ function renderSubCard(work) {
     event.stopPropagation();
     repairWork(subState.activeId, work).catch(reportError);
   });
-  body.appendChild(el('div', { className: 'sub-card-foot' }, [prog, errBox, repairBtn, btn]));
+  const unlikeBtn = el('button', { type: 'button', id: `UnlikeClearButton_${work.sourceId}`, className: 'btn btn-danger-soft sub-unlike-btn', text: '取消喜欢并清除', 'aria-label': `取消喜欢并清除：${work.title || work.sourceId}`, hidden: 'hidden' });
+  unlikeBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    openUnlikeClearDialog(subState.activeId, work);
+  });
+  body.appendChild(el('div', { className: 'sub-card-foot' }, [prog, errBox, unlikeBtn, repairBtn, btn]));
   card.appendChild(body);
   // 可保存且有图片页的作品：点卡片/封面打开详情灯箱（按钮、链接、R-18 揭示按钮不触发）；R-18 未揭示不能打开/不能请求 preview
   const openable = !unsupported && (!r18 || revealed) && Number(work.pageCount) > 0 && Boolean(work.thumbUrl);
@@ -1099,6 +1212,7 @@ function renderSubCard(work) {
     prog.hidden = false;
     prog.textContent = `进度 ${ui.progress.done}/${ui.progress.total}`;
   }
+  if (unlikeUiInfo(work).visible && ui.kind === 'saved') unlikeBtn.hidden = false;
   if (work.saved && work.needsArchiveRepair && !work.repairing && ui.kind === 'saved') {
     repairBtn.hidden = false;
     repairBtn.disabled = false;
@@ -1560,6 +1674,15 @@ function bindSubscriptionEvents() {
   const searchClear = $('btn-sub-search-clear');
   if (searchClear) searchClear.addEventListener('click', () => clearSubSearch({ focusInput: true }));
   bindSubWorkModalEvents();
+  // R59：取消喜欢并清除确认模态（非提交表单；关闭/遮罩点击/确认）
+  const unlikeDlg = $('dlg-unlike-clear');
+  if (unlikeDlg && unlikeDlg.dataset.bound !== '1') {
+    unlikeDlg.dataset.bound = '1';
+    unlikeDlg.addEventListener('click', (event) => { if (event.target === unlikeDlg && !subState.unlikeClear.busy) unlikeDlg.close(); });
+    unlikeDlg.addEventListener('cancel', (event) => { event.preventDefault(); if (!subState.unlikeClear.busy) unlikeDlg.close(); });
+  }
+  if ($('btn-unlike-clear-cancel')) $('btn-unlike-clear-cancel').addEventListener('click', () => { if (!subState.unlikeClear.busy) $('dlg-unlike-clear')?.close(); });
+  if ($('btn-unlike-clear-confirm')) $('btn-unlike-clear-confirm').addEventListener('click', () => { confirmUnlikeClear().catch(reportError); });
 }
 
 bindSubscriptionEvents();

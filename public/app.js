@@ -34,6 +34,12 @@ const state = {
   savedToast: { items: [], timer: 0, locating: false, locateToken: 0 },
   highlightWorkId: null,
   highlightTimer: 0,
+  /** R59：下载队列（后端真实队列；面板/pending 卡/取消/重排） */
+  queue: { items: [], recent: [], activeJobId: null, runningCount: 0, queuedCount: 0, pendingCount: 0, maxQueue: 200, open: false, timer: 0, inFlight: false, lastHadPending: false },
+  /** R59：壁纸库 revision 外部变更自动同步（轻量 health 轮询） */
+  librarySync: { lastRevision: null, lastCount: null, timer: 0, externalTimer: 0, suppressNoticeUntil: 0, checking: false, deleting: false },
+  updatedToast: { count: 0, timer: 0, locating: false },
+  unlikeClear: { busy: false, target: null },
 };
 
 const TYPE_LABEL = { Img: '图片', Video: '视频', AnimatedImg: '动图', Work: '作品' };
@@ -309,6 +315,11 @@ async function loadHealth() {
     `Profile：${profileName}`,
   ];
   $('server-stat').textContent = parts.join(' · ');
+  // R59：记录已看到的库版本/真实数量（供自动同步判定）；pending 占位不改变此基线
+  if (Number.isFinite(Number(state.health.revision))) {
+    state.librarySync.lastRevision = Number(state.health.revision);
+    state.librarySync.lastCount = Number(state.health.wallpaperCount) || 0;
+  }
   return true;
 }
 
@@ -386,6 +397,17 @@ function clearProfileUiState() {
   state.playlists = [];
   state.health = null;
   state.config = null;
+  // R59：切 Profile 重置队列/自动同步/提示（不串 profile；旧轮询响应靠 profile 校验丢弃）
+  clearTimeout(state.queue.timer);
+  clearTimeout(state.librarySync.timer);
+  clearTimeout(state.librarySync.externalTimer);
+  clearTimeout(state.updatedToast.timer);
+  state.queue = { items: [], recent: [], activeJobId: null, runningCount: 0, queuedCount: 0, pendingCount: 0, maxQueue: 200, open: false, timer: 0, inFlight: false, lastHadPending: false };
+  state.updatedToast = { count: 0, timer: 0, locating: false };
+  state.librarySync = { lastRevision: null, lastCount: null, timer: 0, externalTimer: 0, suppressNoticeUntil: 0, checking: false, deleting: false };
+  hideLibraryUpdatedToast();
+  closeQueuePanel();
+  renderQueueBadge();
   $('grid').textContent = '';
   $('playlist-ul').textContent = '';
   renderPlaylistDetailEmpty();
@@ -594,6 +616,9 @@ async function loadWallpapers() {
   if (token !== state.wallpaperLoadToken || profile !== state.profile) return false;
   state.wallpapers = data;
   state.query.page = data.page;
+  // R59：已删除/不存在的 id 从选择中移除；pending 占位不可选
+  const validIds = new Set((data.items || []).filter((w) => !w.pending).map((w) => w.id));
+  for (const id of [...state.selected]) if (!validIds.has(id)) state.selected.delete(id);
   renderGrid();
   return true;
 }
@@ -938,13 +963,325 @@ async function loadPlaylistDetail(id) {
   renderPlaylistDetail(playlist, expanded);
 }
 
+// ---------------------------------------------------------------- R59：下载队列 / pending 占位 / 自动同步 / 删除
+
+const QUEUE_ERROR_TEXT = {
+  archive_too_large: '图包超过大小/解压限制', archive_invalid: '图包已损坏或内容不安全', archive_unsupported: '图包加密或压缩格式不支持', archive_download_failed: '图包下载失败', upstream_timeout: '上游请求超时', upstream_forbidden: '上游拒绝访问', rate_limited: '上游限流', too_many_pages: '页数超过上限', save_queue_full: '保存队列已满', disk_full: '磁盘空间不足', job_canceled: '已取消', canceled: '已取消',
+};
+function queueErrorText(err) {
+  if (!err) return '未知错误';
+  const code = err.code || err.errorCode || '';
+  return QUEUE_ERROR_TEXT[code] || err.message || code || '未知错误';
+}
+function archiveMB(n) { return `${((Number(n) || 0) / (1024 * 1024)).toFixed(2)} MB`; }
+function jobProgressText(job) {
+  const p = (job && job.progress) || {};
+  const done = Number(p.done) || 0; const total = Number(p.total) || 0;
+  if (p.phase === 'archive_download') {
+    const db = Number(p.doneBytes) || 0; const tb = Number(p.totalBytes) || 0;
+    return tb > 0 ? `下载图包中 ${archiveMB(db)} / ${archiveMB(tb)}` : `下载图包中 ${archiveMB(db)}`;
+  }
+  if (p.phase === 'archive_extract') return total > 0 ? `解压图包中…（共 ${total} 页）` : '解压图包中…';
+  if (p.phase === 'finalizing') {
+    if ((job && job.hasArchives) || p.archiveCount > 0 || p.archiveImageCount > 0 || p.archiveIndex > 0 || job?.repair) return total > 0 ? `写入图片 ${done}/${total}` : '整理图片中…';
+  }
+  return total > 0 ? `下载中 ${done}/${total}` : '保存中…';
+}
+function queueStatusText(job) {
+  if (!job) return '';
+  if (job.status === 'queued') return `排队中 · 第 ${Math.max(1, Number(job.queuePosition) || 1)} 位`;
+  if (job.status === 'running') return job.canceling ? '正在取消…' : jobProgressText(job);
+  if (job.status === 'failed') return `失败：${queueErrorText(job.error)}`;
+  if (job.status === 'canceled') return '已取消';
+  if (job.status === 'done') return '已完成';
+  return job.status || '';
+}
+function pendingProgressText(w) {
+  if (w.pendingState === 'queued') return `排队中 · 第 ${Math.max(1, Number(w.queuePosition) || 1)} 位`;
+  return jobProgressText({ progress: w.progress || {}, hasArchives: w.hasArchives, status: 'running' });
+}
+function pendingPercent(w) {
+  const p = w.progress || {};
+  if (w.pendingState === 'queued') return 0;
+  if (p.phase === 'archive_download' && Number(p.totalBytes) > 0) return Math.max(0, Math.min(100, Math.round((Number(p.doneBytes) || 0) / Number(p.totalBytes) * 100)));
+  const total = Number(p.total) || 0; const done = Number(p.done) || 0;
+  return total > 0 ? Math.max(0, Math.min(100, Math.round(done / total * 100))) : 0;
+}
+
+function renderPendingCard(w) {
+  const title = w.title || `作品 ${w.sourceId}`;
+  const status = pendingProgressText(w);
+  const pct = pendingPercent(w);
+  const card = el('figure', { class: 'card pending-card', role: 'status', 'aria-live': 'polite', 'aria-label': `${title}，${status}，正在保存中`, dataset: { id: w.id, pendingJob: w.jobId || '' } });
+  const thumb = el('div', { className: 'thumb pending-thumb' });
+  thumb.appendChild(el('div', { className: 'pending-icon', 'aria-hidden': 'true', text: '⏳' }));
+  thumb.appendChild(el('span', { className: 'badge badge-work', text: w.pendingState === 'queued' ? '排队中' : '下载中' }));
+  if (w.hasArchives) thumb.appendChild(el('span', { className: 'pending-archive-badge', text: '含图包' }));
+  thumb.appendChild(el('div', { className: 'pending-progress' }, [
+    el('div', { className: 'pending-progress-track', 'aria-hidden': 'true' }, [el('div', { className: 'pending-progress-fill', style: `width:${pct}%` })]),
+    el('span', { className: 'pending-progress-text', text: status }),
+  ]));
+  const subText = [w.author || '', w.pendingState === 'queued' ? '等待下载' : '正在保存', w.source || ''].filter(Boolean).join(' · ');
+  const meta = el('figcaption', { className: 'card-meta' }, [
+    el('span', { className: 'card-name', title, text: title }),
+    el('span', { className: 'card-sub', title: subText, text: subText }),
+  ]);
+  card.append(thumb, meta);
+  return card;
+}
+
+function renderQueueBadge() {
+  const badge = $('queue-count');
+  if (badge) badge.textContent = String(Number(state.queue.pendingCount) || 0);
+  const btn = $('btn-queue');
+  if (btn) btn.classList.toggle('has-active', (Number(state.queue.pendingCount) || 0) > 0);
+}
+function queueActionButton(label, action, job, disabled = false) {
+  const b = el('button', { type: 'button', className: 'btn queue-item-btn', text: label, disabled: disabled ? 'disabled' : undefined, 'aria-label': `${label}：${job.title || job.sourceId}` });
+  b.disabled = !!disabled;
+  b.addEventListener('click', () => { queueAction(job.id, action).catch(reportError); });
+  return b;
+}
+function renderQueuePanel() {
+  const panel = $('queue-panel'); const list = $('queue-list'); const recentBox = $('queue-recent'); const recentWrap = $('queue-recent-wrap');
+  if (!panel || !list) return;
+  const q = state.queue;
+  $('queue-summary').textContent = `正在下载 ${q.runningCount} · 排队 ${q.queuedCount}`;
+  list.textContent = '';
+  if (!q.items || q.items.length === 0) {
+    list.appendChild(el('div', { className: 'queue-empty' }, [
+      el('div', { className: 'queue-empty-icon', 'aria-hidden': 'true', text: '✓' }),
+      el('div', { text: '当前没有正在下载或排队的任务' }),
+      el('div', { className: 'queue-empty-sub', text: '在订阅作品上点「喜欢该作品」后会出现在这里；任务状态也会在壁纸列表中以占位卡显示。' }),
+    ]));
+  }
+  for (const job of q.items || []) {
+    const row = el('div', { className: `queue-item ${job.status === 'queued' ? 'queued' : 'running'}${job.canceling ? ' canceling' : ''}`, dataset: { jobId: job.id } });
+    const top = el('div', { className: 'queue-item-top' }, [
+      el('div', { className: 'queue-item-title', title: job.title || job.sourceId, text: job.title || `作品 ${job.sourceId}` }),
+      el('span', { className: `queue-item-status ${job.status}`, text: job.repair ? '补全图包' : (job.status === 'running' ? '保存中' : '排队') }),
+    ]);
+    row.appendChild(top);
+    row.appendChild(el('div', { className: 'queue-item-sub', text: [job.author || '', job.source || '', job.sourceId].filter(Boolean).join(' · ') }));
+    row.appendChild(el('div', { className: 'queue-item-progress', text: queueStatusText(job) }));
+    if (job.status === 'queued') {
+      row.appendChild(el('div', { className: 'queue-item-actions' }, [
+        queueActionButton('上移', 'up', job, Number(job.queuePosition) <= 1),
+        queueActionButton('置顶', 'top', job, Number(job.queuePosition) <= 1),
+        queueActionButton('取消', 'cancel', job, job.cancelable === false),
+      ]));
+    } else {
+      row.appendChild(el('div', { className: 'queue-item-actions' }, [queueActionButton(job.canceling ? '正在取消…' : '取消', 'cancel', job, job.cancelable === false || job.canceling === true)]));
+    }
+    list.appendChild(row);
+  }
+  if (recentBox && recentWrap) {
+    recentBox.textContent = '';
+    const recent = q.recent || [];
+    recentWrap.hidden = recent.length === 0;
+    for (const job of recent.slice(0, 10)) {
+      recentBox.appendChild(el('div', { className: `queue-recent-item ${job.status}` }, [
+        el('span', { className: 'queue-recent-title', text: job.title || `作品 ${job.sourceId}` }),
+        el('span', { className: 'queue-recent-status', text: job.status === 'canceled' ? '已取消' : `失败：${queueErrorText(job.error)}` }),
+      ]));
+    }
+  }
+  const cancelAll = $('btn-queue-cancel-all');
+  if (cancelAll) { cancelAll.disabled = q.queuedCount === 0; cancelAll.textContent = q.queuedCount > 0 ? `取消全部排队 (${q.queuedCount})` : '取消全部排队'; }
+  const limit = $('queue-limit'); if (limit) limit.textContent = `每 Profile 上限 ${q.maxQueue || 200}`;
+}
+function openQueuePanel() {
+  const panel = $('queue-panel'); const backdrop = $('queue-backdrop'); if (!panel) return;
+  state.queue.open = true; panel.hidden = false; if (backdrop) backdrop.hidden = false;
+  $('btn-queue')?.setAttribute('aria-expanded', 'true');
+  renderQueuePanel();
+  renderLibraryUpdatedToast();
+  pollQueue().catch(() => {});
+}
+function closeQueuePanel() {
+  const panel = $('queue-panel'); const backdrop = $('queue-backdrop'); if (!panel) return;
+  const wasOpen = state.queue.open;
+  state.queue.open = false; panel.hidden = true; if (backdrop) backdrop.hidden = true;
+  $('btn-queue')?.setAttribute('aria-expanded', 'false');
+  if (wasOpen) renderLibraryUpdatedToast();
+}
+async function queueAction(jobId, action) {
+  try {
+    if (action === 'cancel') await apiFetch(`/api/works-save-jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST', body: {} });
+    else if (action === 'up' || action === 'top') await apiFetch(`/api/works-save-jobs/${encodeURIComponent(jobId)}/priority`, { method: 'POST', body: { move: action } });
+    if (action === 'cancel') toast('已取消该下载任务', 'ok');
+    else if (action === 'top') toast('已置顶到队列最前', 'ok');
+    else if (action === 'up') toast('已上移一位', 'ok');
+  } catch (err) {
+    toast(`队列操作失败：${queueErrorText(err)}`, 'error');
+    throw err;
+  }
+  await pollQueue({ forceRefresh: true }).catch(() => {});
+  if (action !== 'up' && action !== 'top') { setTimeout(() => pollQueue().catch(() => {}), 250); }
+}
+function scheduleQueuePoll(delay) {
+  clearTimeout(state.queue.timer);
+  if (document.visibilityState !== 'visible') return;
+  state.queue.timer = setTimeout(() => { pollQueue().catch(() => {}); }, typeof delay === 'number' ? delay : (state.queue.pendingCount > 0 ? 900 : 5000));
+}
+async function pollQueue({ forceRefresh = false } = {}) {
+  if (state.queue.inFlight || state.profileBusy) return;
+  if (document.visibilityState !== 'visible' && !forceRefresh) return;
+  state.queue.inFlight = true; const profile = state.profile;
+  const prevKey = JSON.stringify((state.queue.items || []).map((x) => [x.id, x.status, x.progress, x.queuePosition, x.canceling]));
+  const prevHad = (state.queue.items || []).length > 0;
+  try {
+    const data = await apiFetch('/api/works-save-queue');
+    if (profile !== state.profile) return;
+    const keepOpen = state.queue.open;
+    state.queue = { ...state.queue, ...data, open: keepOpen };
+    renderQueueBadge();
+    if (state.queue.open) renderQueuePanel();
+    const activeNow = (Number(data.pendingCount) || 0) > 0;
+    const newKey = JSON.stringify((data.items || []).map((x) => [x.id, x.status, x.progress, x.queuePosition, x.canceling]));
+    if (activeNow || prevHad) state.librarySync.suppressNoticeUntil = Date.now() + 5000;
+    if (activeNow || forceRefresh || prevKey !== newKey || prevHad !== activeNow) {
+      // 队列活动/完成/失败/取消：自动刷新占位卡/真实 Work 与计数（不弹 R56 保存提示；R56/R58 自己保存提示条保持独立）
+      await loadWallpapers().catch(() => {});
+      if (!activeNow || prevHad !== activeNow) await loadHealth().catch(() => {});
+    }
+  } catch { /* 队列轮询失败静默，保留旧状态 */ }
+  finally { state.queue.inFlight = false; scheduleQueuePoll(); }
+}
+
+// -------- 壁纸库 revision 轻量轮询（其它客户端/外部改动自动同步；自己 R56 保存/队列完成去重）
+async function refreshLibraryPreservingView() {
+  await loadWallpapers();
+  if (state.wallpapers.items.length === 0 && state.wallpapers.total > 0) {
+    state.query.page = Math.max(1, Math.ceil(state.wallpapers.total / (state.wallpapers.size || state.query.size || 60)));
+    await loadWallpapers();
+  }
+  await loadHealth();
+}
+async function pollLibraryRevision() {
+  if (state.librarySync.checking || state.libraryRefresh.running || state.profileBusy || state.librarySync.deleting) { scheduleLibrarySync(); return; }
+  if (document.visibilityState !== 'visible') return;
+  state.librarySync.checking = true; const profile = state.profile;
+  try {
+    const data = await apiFetch('/api/health');
+    if (profile !== state.profile) return;
+    const prevRev = state.librarySync.lastRevision; const prevCount = state.librarySync.lastCount;
+    const rev = Number(data.revision); const count = Number(data.wallpaperCount) || 0;
+    if (prevRev === null || prevCount === null) {
+      state.librarySync.lastRevision = Number.isFinite(rev) ? rev : 0; state.librarySync.lastCount = count;
+    } else if ((Number.isFinite(rev) && rev !== prevRev) || count !== prevCount) {
+      const added = count - prevCount;
+      const allowNotice = added > 0 && Date.now() > state.librarySync.suppressNoticeUntil && !state.queue.open;
+      // 保留 q/type/root/page；若当前页越界由 refreshLibraryPreservingView 回退有效页
+      await refreshLibraryPreservingView();
+      if (allowNotice && profile === state.profile) showLibraryUpdatedToast(added);
+    }
+  } catch { /* 轮询失败静默保留旧列表/旧提示状态；下轮退避 */ }
+  finally {
+    state.librarySync.checking = false;
+    scheduleLibrarySync(document.visibilityState === 'visible' ? 2800 : 10000);
+  }
+}
+function scheduleLibrarySync(delay = 2800) {
+  clearTimeout(state.librarySync.timer);
+  if (document.visibilityState !== 'visible') return;
+  state.librarySync.timer = setTimeout(() => { pollLibraryRevision().catch(() => {}); }, delay);
+}
+
+function renderLibraryUpdatedToast() {
+  const box = $('library-updated-toast'); if (!box) return;
+  const st = state.updatedToast;
+  const show = Number(st.count) > 0 && !state.queue.open;
+  const text = $('library-updated-text');
+  if (!show) {
+    try { if (box.matches(':popover-open')) box.hidePopover(); } catch { /* ignore */ }
+    box.hidden = true; return;
+  }
+  if (text) text.textContent = `壁纸库已更新：新增 ${st.count} 个壁纸`;
+  try { if (!box.matches(':popover-open')) box.showPopover(); } catch { /* ignore */ }
+  box.hidden = false;
+}
+function showLibraryUpdatedToast(count) {
+  const st = state.updatedToast;
+  st.count = count; clearTimeout(st.timer);
+  st.timer = setTimeout(() => { st.timer = 0; hideLibraryUpdatedToast(); }, 8000);
+  renderLibraryUpdatedToast();
+}
+function hideLibraryUpdatedToast() {
+  const st = state.updatedToast;
+  clearTimeout(st.timer); st.timer = 0; st.count = 0; st.locating = false;
+  renderLibraryUpdatedToast();
+}
+async function viewLibraryUpdatedLatest() {
+  const st = state.updatedToast;
+  if (st.locating || st.count <= 0) return;
+  st.locating = true;
+  const profile = state.profile;
+  try {
+    showView('wallpapers');
+    state.query.q = ''; state.query.type = ''; state.query.root = ''; state.query.page = 1;
+    if ($('search')) $('search').value = '';
+    if ($('type-filter')) $('type-filter').value = '';
+    if ($('root-filter')) $('root-filter').value = '';
+    await loadWallpapers();
+    const total = Number(state.wallpapers.total) || 0;
+    const size = Number(state.wallpapers.size) || Number(state.query.size) || 60;
+    const lastPage = Math.max(1, Math.ceil(total / size));
+    if (lastPage !== state.query.page || state.wallpapers.items.length === 0) { state.query.page = lastPage; await loadWallpapers(); }
+    if (profile !== state.profile) return;
+    const items = (state.wallpapers.items || []).filter((w) => !w.pending);
+    const latest = items[items.length - 1];
+    if (latest) highlightSavedWork(latest.id);
+    hideLibraryUpdatedToast();
+  } catch (err) {
+    st.locating = false;
+    toast(`查看最新壁纸失败：${err?.message || '请稍后重试'}`, 'error');
+  }
+}
+
+// -------- R59：批量删除（复用多选；仅真实壁纸，不删除 pending 占位）
+function openDeleteSelectedDialog() {
+  const ids = [...state.selected].filter((id) => (state.wallpapers.items || []).some((w) => w.id === id && !w.pending));
+  if (ids.length === 0) return;
+  state.deleteTargetIds = ids;
+  const desc = $('delete-wallpapers-desc');
+  if (desc) desc.textContent = `将删除选中的 ${ids.length} 个壁纸（作品会删除整个作品目录，普通壁纸删除单文件）。`;
+  const err = $('delete-wallpapers-error'); if (err) { err.hidden = true; err.textContent = ''; }
+  const confirm = $('btn-delete-confirm'); if (confirm) confirm.disabled = false;
+  const dlg = $('dlg-delete-wallpapers'); if (dlg && !dlg.open) dlg.showModal();
+}
+async function confirmDeleteSelected() {
+  if (state.librarySync.deleting) return;
+  const ids = Array.isArray(state.deleteTargetIds) ? state.deleteTargetIds.slice() : [];
+  if (ids.length === 0) return;
+  const confirm = $('btn-delete-confirm'); const errBox = $('delete-wallpapers-error');
+  state.librarySync.deleting = true; if (confirm) { confirm.disabled = true; confirm.textContent = '删除中…'; }
+  try {
+    const res = await apiFetch('/api/wallpapers/batch-delete', { method: 'POST', body: { ids } });
+    for (const r of res.results || []) if (r.ok) state.selected.delete(r.id);
+    state.deleteTargetIds = [];
+    const dlg = $('dlg-delete-wallpapers'); if (dlg && dlg.open) dlg.close();
+    await refreshLibraryPreservingView().catch(() => {});
+    await loadPlaylists().catch(() => {});
+    if (res.failedCount > 0) {
+      const failedText = (res.results || []).filter((r) => !r.ok).slice(0, 3).map((r) => `${r.id}：${r.message || r.code || '失败'}`).join('；');
+      toast(`已删除 ${res.deletedCount} 个，失败 ${res.failedCount} 个${failedText ? `（${failedText}）` : ''}`, 'error');
+    } else toast(`已删除 ${res.deletedCount} 个壁纸${res.freedBytes ? `，释放 ${formatSize(res.freedBytes)}` : ''}`, 'ok');
+  } catch (err) {
+    if (errBox) { errBox.hidden = false; errBox.textContent = `删除失败：${err?.message || '请稍后重试'}`; }
+  } finally {
+    state.librarySync.deleting = false;
+    if (confirm) { confirm.disabled = false; confirm.textContent = '确认删除'; }
+  }
+}
+
 // ---------------------------------------------------------------- 壁纸网格
 
 function renderGrid() {
   const grid = $('grid');
   grid.textContent = '';
   const fragment = document.createDocumentFragment();
-  for (const wallpaper of state.wallpapers.items) fragment.appendChild(renderCard(wallpaper));
+  for (const wallpaper of state.wallpapers.items) fragment.appendChild(wallpaper.pending ? renderPendingCard(wallpaper) : renderCard(wallpaper));
   grid.appendChild(fragment);
 
   $('grid-empty').hidden = state.wallpapers.items.length > 0;
@@ -1160,6 +1497,8 @@ function renderSelectionBar() {
   const count = state.selected.size;
   $('selected-count').textContent = String(count);
   bar.hidden = count === 0;
+  const del = $('btn-delete-selected');
+  if (del) { del.textContent = `删除所选 (${count})`; del.disabled = count === 0; }
   if (count > 0) renderAddTargets();
 }
 
@@ -1712,6 +2051,19 @@ function bindEvents() {
   // R56：全局保存提示条（非模态 popover，不抢焦点）与刷新失败重试
   if ($('btn-saved-toast-view')) $('btn-saved-toast-view').addEventListener('click', () => { viewSavedToastTarget().catch(reportError); });
   if ($('btn-saved-toast-close')) $('btn-saved-toast-close').addEventListener('click', () => hideSavedToast());
+  // R59：下载队列抽屉 / 更新提示 / 批量删除确认 / 自动同步轮询
+  if ($('btn-queue')) $('btn-queue').addEventListener('click', () => { if (state.queue.open) closeQueuePanel(); else openQueuePanel(); });
+  if ($('btn-queue-close')) $('btn-queue-close').addEventListener('click', closeQueuePanel);
+  if ($('queue-backdrop')) $('queue-backdrop').addEventListener('click', closeQueuePanel);
+  if ($('btn-queue-cancel-all')) $('btn-queue-cancel-all').addEventListener('click', async () => {
+    try { const r = await apiFetch('/api/works-save-queue/cancel-all', { method: 'POST', body: {} }); toast(r.canceled > 0 ? `已取消 ${r.canceled} 个排队任务` : '没有排队中的任务', r.canceled > 0 ? 'ok' : ''); await pollQueue({ forceRefresh: true }); } catch (err) { toast(`取消失败：${queueErrorText(err)}`, 'error'); }
+  });
+  if ($('btn-library-updated-view')) $('btn-library-updated-view').addEventListener('click', () => { viewLibraryUpdatedLatest().catch(reportError); });
+  if ($('btn-library-updated-close')) $('btn-library-updated-close').addEventListener('click', () => hideLibraryUpdatedToast());
+  if ($('btn-delete-selected')) $('btn-delete-selected').addEventListener('click', openDeleteSelectedDialog);
+  if ($('btn-delete-cancel')) $('btn-delete-cancel').addEventListener('click', () => $('dlg-delete-wallpapers')?.close());
+  if ($('btn-delete-confirm')) $('btn-delete-confirm').addEventListener('click', () => { confirmDeleteSelected().catch(reportError); });
+  document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && state.queue.open) { event.preventDefault(); closeQueuePanel(); } });
   if ($('btn-library-refresh-retry')) $('btn-library-refresh-retry').addEventListener('click', () => { retryLibraryRefresh(); });
 
   $('btn-settings').addEventListener('click', openSettings);
@@ -1832,7 +2184,14 @@ function bindEvents() {
     if (state.libraryRefresh.dirty) ensureLibraryFresh().catch(() => {});
   });
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && state.libraryRefresh.dirty) ensureLibraryFresh().catch(() => {});
+    if (document.visibilityState === 'visible') {
+      if (state.libraryRefresh.dirty) ensureLibraryFresh().catch(() => {});
+      // R59：回前台立即轻量同步库版本 + 队列；隐藏时暂停定时轮询
+      state.librarySync.timer = setTimeout(() => { pollLibraryRevision().catch(() => {}); }, 50);
+      state.queue.timer = setTimeout(() => { pollQueue().catch(() => {}); }, 60);
+    } else {
+      clearTimeout(state.librarySync.timer); clearTimeout(state.queue.timer);
+    }
   });
 
   // 「/」快速聚焦搜索框
@@ -1855,6 +2214,9 @@ async function init() {
     // 先取 profile 列表（无 profile 上下文），校正本地保存的选择（不存在 → default），再加载数据
     await loadProfiles();
     await reloadAllData();
+    // R59：启动队列轻量轮询（活动 ~0.9s / 空闲 5s）与库 revision 自动同步（~2.8s；hidden 暂停）
+    state.queue.timer = setTimeout(() => { pollQueue().catch(() => {}); }, 600);
+    scheduleLibrarySync(2800);
   } catch (err) {
     reportError(err);
     $('server-stat').textContent = '连接服务端失败';
