@@ -36,6 +36,9 @@ services:
       KEMONO_UA: "${KEMONO_UA:-}"
       # Pawchive 默认按 SFW 显示（无标记封面自动可见）；显式设 1 可恢复无标记即按 R-18 锁定（旧 Kemono 模式默认仍锁定）；0 关闭；显式 flags 始终优先。
       KEMONO_ASSUME_NSFW: "${KEMONO_ASSUME_NSFW:-}"
+      # R58.1 慢速代理/大图包超时透传（留空则用适配器默认：图片 300000ms=5min，归档 1800000ms=30min；按需在 .env 设更大）
+      KEMONO_IMAGE_TIMEOUT_MS: "${KEMONO_IMAGE_TIMEOUT_MS:-}"
+      KEMONO_ARCHIVE_TIMEOUT_MS: "${KEMONO_ARCHIVE_TIMEOUT_MS:-}"
       # 可选：站点模式（pawchive|kemono；未设按 base 主机自动：pawchive.pw→pawchive，其余→旧兼容）；mock/镜像可用
       # KEMONO_SITE: "${KEMONO_SITE:-}"
       # 可选：测试/自建镜像/旧站兼容时覆盖上游；生产保持注释（默认 https://pawchive.pw）
