@@ -84,6 +84,11 @@ const SUB_LABELS = {
   cloudflare_blocked: 'Kemono 被 Cloudflare/访问策略拦截（可在服务端配置 KEMONO_COOKIE 或稍后重试）',
   save_queue_full: '保存队列已满，请稍后再试',
   subscription_disabled: '订阅已停用且尚无缓存',
+  archive_too_large: '图包超过大小/解压限制，无法保存',
+  archive_invalid: '图包已损坏或内容不安全，无法解压',
+  archive_unsupported: '图包加密或使用了不支持的压缩格式（仅支持 zip/cbz 的 store/deflate）',
+  archive_download_failed: '图包下载失败，请稍后重试',
+  unsupported_archive: '暂不支持此压缩格式（仅支持 zip/cbz 图包；rar/7z 等不支持）',
 };
 
 const UNSUPPORTED_REASON_LABELS = {
@@ -94,6 +99,7 @@ const UNSUPPORTED_REASON_LABELS = {
   incomplete_pages: '页面不完整，暂不可保存',
   pages_unavailable: '页面不可用',
   too_many_pages: '页数超过保存上限',
+  unsupported_archive: '仅支持 zip/cbz 图包（rar/7z 等不支持）',
   unknown: '暂不支持保存',
 };
 
@@ -515,18 +521,62 @@ function renderSubDetail() {
   updateSubSearchUi();
 }
 
+function archiveSizeText(n) {
+  const num = Number(n) || 0;
+  if (typeof formatSize === 'function') return formatSize(num);
+  if (num >= 1024 * 1024) return `${(num / (1024 * 1024)).toFixed(1)} MB`;
+  if (num >= 1024) return `${(num / 1024).toFixed(1)} KB`;
+  return `${num} B`;
+}
+
+/** R58：保存/修复任务阶段（phase）→ 中文标签 + 进度文本；保留旧 {done,total} 页数语义 */
+function jobPhaseInfo(job, fallbackTotal) {
+  const p = (job && job.progress) || {};
+  const done = Number.isFinite(Number(p.done)) ? Number(p.done) : 0;
+  const totalNum = Number(p.total);
+  const total = Number.isFinite(totalNum) && totalNum > 0 ? totalNum : (Number(fallbackTotal) || 0);
+  const progress = { ...p, done, total };
+  if (p.phase === 'archive_download') {
+    const db = Math.max(0, Number(p.doneBytes) || 0);
+    const tb = Math.max(0, Number(p.totalBytes) || 0);
+    const mb = (n) => `${(n / (1024 * 1024)).toFixed(2)} MB`;
+    const label = tb > 0 ? `下载图包中 ${mb(db)} / ${mb(tb)}` : `下载图包中 ${mb(db)}`;
+    return { kind: 'busy', label, disabled: true, progress, phase: p.phase, phaseText: label, error: null };
+  }
+  if (p.phase === 'archive_extract') {
+    const label = '解压图包中…';
+    const phaseText = total > 0 ? `解压图包中…（共 ${total} 页）` : '解压图包中…';
+    return { kind: 'busy', label, disabled: true, progress, phase: p.phase, phaseText, error: null };
+  }
+  const archiveJob = p.archiveCount > 0 || p.archiveIndex > 0 || p.archiveImageCount > 0 || job?.repair === true || job?.result?.archiveIncluded === true;
+  if (p.phase === 'finalizing' && archiveJob) {
+    const label = total > 0 ? `写入图片 ${done}/${total}` : '整理图片中…';
+    return { kind: 'busy', label, disabled: true, progress, phase: p.phase, phaseText: label, error: null };
+  }
+  const label = total > 0 ? `下载中 ${done}/${total}` : '保存中…';
+  return { kind: 'busy', label, disabled: true, progress, phase: p.phase || 'pages', phaseText: total > 0 ? `进度 ${done}/${total}` : '', error: null };
+}
+
 function getWorkUiState(work) {
   const sid = work.sourceId;
+  const job0 = subState.workJobs.get(sid) || null;
   if (subState.pending.get(sid) === 'posting') {
-    return { kind: 'busy', label: '保存中…', disabled: true, progress: null, error: null };
+    return { kind: 'busy', label: work.saved && work.needsArchiveRepair ? '准备补全图包…' : '保存中…', disabled: true, progress: null, error: null, phaseText: '' };
+  }
+  // R58：已保存旧作品正在补全图包（job.repair=true 或服务端 DTO repairing=true）→ 优先显示图包进度，不直接显示已保存禁用态
+  if (job0 && job0.repair === true && job0.status !== 'failed' && job0.status !== 'done') {
+    return jobPhaseInfo(job0, work.pageCount);
+  }
+  if (work.repairing === true) {
+    return jobPhaseInfo(job0 || { repair: true, progress: work.progress || { phase: 'pages' } }, work.pageCount);
   }
   if (work.saved || work.saveState === 'saved') {
-    return { kind: 'saved', label: work.inLibrary === false ? '已保存 · 刷新库中' : '✓ 已喜欢 · 已落盘', disabled: true, progress: work.progress || null, error: null };
+    return { kind: 'saved', label: work.inLibrary === false ? '已保存 · 刷新库中' : '✓ 已喜欢 · 已落盘', disabled: true, progress: work.progress || null, error: null, phaseText: '' };
   }
   if (work.supported === false) {
-    return { kind: 'unsupported', label: '不支持保存', disabled: true, progress: null, error: null, title: unsupportedReasonText(work) };
+    return { kind: 'unsupported', label: '不支持保存', disabled: true, progress: null, error: null, title: unsupportedReasonText(work), phaseText: '' };
   }
-  let job = subState.workJobs.get(sid) || null;
+  let job = job0;
   if (!job && (work.saveState === 'queued' || work.saveState === 'downloading' || work.saveState === 'failed')) {
     job = {
       status: work.saveState === 'failed' ? 'failed' : work.saveState === 'queued' ? 'queued' : 'running',
@@ -535,16 +585,25 @@ function getWorkUiState(work) {
     };
   }
   const likeErr = subState.likeErrors.get(sid);
-  if (likeErr) return { kind: 'failed', label: '重试保存', disabled: false, progress: null, error: likeErr };
+  if (likeErr) return { kind: 'failed', label: '重试保存', disabled: false, progress: null, error: likeErr, phaseText: '' };
   if (job) {
     if (job.status === 'failed') {
-      return { kind: 'failed', label: '重试保存', disabled: false, progress: job.progress || null, error: job.error || { code: 'download_failed', message: '保存失败' } };
+      return { kind: 'failed', label: '重试保存', disabled: false, progress: job.progress || null, error: job.error || { code: 'download_failed', message: '保存失败' }, phaseText: '' };
     }
-    const done = job.progress && Number.isFinite(Number(job.progress.done)) ? Number(job.progress.done) : 0;
-    const total = job.progress && Number.isFinite(Number(job.progress.total)) ? Number(job.progress.total) : (Number(work.pageCount) || 0);
-    return { kind: 'busy', label: total > 0 ? `下载中 ${done}/${total}` : '保存中…', disabled: true, progress: { done, total }, error: null };
+    return jobPhaseInfo(job, work.pageCount);
   }
-  return { kind: 'idle', label: '喜欢该作品', disabled: false, progress: null, error: null };
+  return { kind: 'idle', label: '喜欢该作品', disabled: false, progress: null, error: null, phaseText: '' };
+}
+
+/** 修复失败错误（保存态旧作品）或补全按钮可见性共用判定 */
+function repairUiInfo(work) {
+  const sid = work.sourceId;
+  const job = subState.workJobs.get(sid) || null;
+  const activeRepair = (job && job.repair === true && (job.status === 'queued' || job.status === 'running')) || work.repairing === true;
+  const pending = subState.pending.get(sid) === 'posting';
+  const error = work.repairError || (work.saved && work.needsArchiveRepair ? subState.likeErrors.get(sid) : null);
+  const visible = work.saved === true && work.needsArchiveRepair === true && !activeRepair && !pending;
+  return { visible, error: activeRepair ? null : error, activeRepair };
 }
 
 function updateSubCardState(sourceId) {
@@ -553,9 +612,11 @@ function updateSubCardState(sourceId) {
   const work = subState.works.items.find((w) => w.sourceId === sourceId);
   if (!work) return;
   const ui = getWorkUiState(work);
+  const repairInfo = repairUiInfo(work);
   const btn = card.querySelector('.sub-like-btn');
   const errBox = card.querySelector('.sub-work-error');
   const prog = card.querySelector('.sub-work-progress');
+  const repairBtn = card.querySelector('.sub-repair-btn');
   if (btn) {
     btn.textContent = ui.label;
     btn.disabled = ui.disabled;
@@ -564,10 +625,18 @@ function updateSubCardState(sourceId) {
     btn.title = ui.kind === 'unsupported' ? (ui.title || '暂不支持保存') : '';
     btn.setAttribute('aria-label', `${ui.label}${ui.title ? `（${ui.title}）` : ''}：${work.title}`);
   }
+  if (repairBtn) {
+    repairBtn.hidden = !repairInfo.visible;
+    repairBtn.disabled = !repairInfo.visible || ui.kind === 'busy';
+    repairBtn.textContent = '补全图包';
+    repairBtn.setAttribute('aria-label', `补全图包：${work.title || work.sourceId}`);
+    repairBtn.title = '重新下载该帖的 zip/cbz 图包并补全图片页（旧作品保留到新目录完整后替换）';
+  }
+  const shownError = ui.error || repairInfo.error;
   if (errBox) {
-    if (ui.error) {
+    if (shownError) {
       errBox.hidden = false;
-      errBox.textContent = subErrorMessage(ui.error);
+      errBox.textContent = subErrorMessage(shownError);
       errBox.title = errBox.textContent;
     } else {
       errBox.hidden = true;
@@ -575,7 +644,10 @@ function updateSubCardState(sourceId) {
     }
   }
   if (prog) {
-    if (ui.kind === 'busy' && ui.progress && ui.progress.total > 0) {
+    if (ui.kind === 'busy' && ui.phaseText) {
+      prog.hidden = false;
+      prog.textContent = ui.phaseText;
+    } else if (ui.kind === 'busy' && ui.progress && ui.progress.total > 0) {
       prog.hidden = false;
       prog.textContent = `进度 ${ui.progress.done}/${ui.progress.total}`;
     } else {
@@ -603,17 +675,27 @@ function updateSubPreviewLike() {
   if (!p || !p.open || !p.work || !btn) return;
   const work = p.work;
   const ui = getWorkUiState(work);
+  const repairInfo = repairUiInfo(work);
   btn.textContent = ui.label;
   btn.disabled = ui.disabled;
   btn.classList.toggle('saved', ui.kind === 'saved');
   btn.classList.toggle('failed', ui.kind === 'failed');
   btn.title = ui.kind === 'unsupported' ? (ui.title || '暂不支持保存') : '';
   btn.setAttribute('aria-label', `${ui.label}${ui.title ? `（${ui.title}）` : ''}：${work.title || work.sourceId}`);
+  const repairBtn = $('btn-sub-work-repair');
+  if (repairBtn) {
+    repairBtn.hidden = !repairInfo.visible;
+    repairBtn.disabled = !repairInfo.visible || ui.kind === 'busy';
+    repairBtn.textContent = '补全图包';
+    repairBtn.setAttribute('aria-label', `补全图包：${work.title || work.sourceId}`);
+    repairBtn.title = '重新下载该帖的 zip/cbz 图包并补全图片页（旧作品保留到新目录完整后替换）';
+  }
   const errBox = $('sub-work-like-error');
+  const shownError = ui.error || repairInfo.error;
   if (errBox) {
-    if (ui.error) {
+    if (shownError) {
       errBox.hidden = false;
-      errBox.textContent = subErrorMessage(ui.error);
+      errBox.textContent = subErrorMessage(shownError);
       errBox.title = errBox.textContent;
     } else {
       errBox.hidden = true;
@@ -622,7 +704,10 @@ function updateSubPreviewLike() {
   }
   const prog = $('sub-work-like-progress');
   if (prog) {
-    if (ui.kind === 'busy' && ui.progress && ui.progress.total > 0) {
+    if (ui.kind === 'busy' && ui.phaseText) {
+      prog.hidden = false;
+      prog.textContent = ui.phaseText;
+    } else if (ui.kind === 'busy' && ui.progress && ui.progress.total > 0) {
       prog.hidden = false;
       prog.textContent = `保存进度 ${ui.progress.done}/${ui.progress.total}`;
     } else {
@@ -646,7 +731,12 @@ function updateSubWorkModalMeta() {
     meta.textContent = '';
     meta.appendChild(subSourceBadge(work.source, work.serviceName, work.service, 'small'));
     meta.appendChild(el('span', { text: work.author || '未知作者' }));
-    meta.appendChild(el('span', { text: `${total} 页` }));
+    meta.appendChild(el('span', { text: total > 0 ? `${total} 页` : (work.hasArchives ? '含图包' : '0 页') }));
+    if (work.hasArchives === true) {
+      const archiveNames = Array.isArray(work.archiveNames) ? work.archiveNames.filter((x) => typeof x === 'string' && x) : [];
+      const archiveTitle = `含图包${archiveNames.length ? `：${archiveNames.join('、')}` : ''}（保存/补全时提取 zip/cbz 内图片并与直出图去重）`;
+      meta.appendChild(el('span', { className: 'sub-work-archive-badge', text: Number(work.archiveCount) > 1 ? `含图包 ×${work.archiveCount}` : '含图包', title: archiveTitle, 'aria-label': archiveTitle }));
+    }
     if (work.isR18 === true) meta.appendChild(el('span', { className: 'sub-work-r18', text: 'R-18' }));
   }
   const tagsBox = $('sub-work-tags');
@@ -868,6 +958,11 @@ function bindSubWorkModalEvents() {
     const p = subState.preview;
     if (p.open && p.work) likeWork(p.subId, p.work).catch(reportError);
   });
+  const repairBtn = $('btn-sub-work-repair');
+  if (repairBtn) repairBtn.addEventListener('click', () => {
+    const p = subState.preview;
+    if (p.open && p.work) repairWork(p.subId, p.work).catch(reportError);
+  });
 }
 
 function renderSubCard(work) {
@@ -910,6 +1005,13 @@ function renderSubCard(work) {
       renderSubDetail();
     });
     thumb.appendChild(revealBtn);
+  } else if (work.hasArchives) {
+    // R58：仅图包（无直出图）的封面占位——保存/补全后从图包提取图片；不误导为固定页数
+    thumb.appendChild(el('div', { className: 'sub-thumb-archive-placeholder' }, [
+      el('span', { className: 'sub-thumb-archive-icon', text: '图包' }),
+      el('span', { className: 'sub-thumb-archive-title', text: work.archiveCount > 1 ? `含 ${work.archiveCount} 个图包` : '含图包' }),
+      el('span', { className: 'unsupported-reason', text: work.archiveIncluded ? '已提取图包内图片' : '保存后提取图包内图片' }),
+    ]));
   } else {
     thumb.appendChild(el('div', { className: 'sub-loading', text: '暂无封面' }));
   }
@@ -919,6 +1021,11 @@ function renderSubCard(work) {
       else thumb.appendChild(el('span', { className: 'sub-thumb-badge', text: work.workType === 'manga' ? '漫画' : work.source === 'kemono' ? 'Kemono' : '插画' }));
     }
     if (Number(work.pageCount) > 0) thumb.appendChild(el('span', { className: 'sub-thumb-pages', text: `×${work.pageCount}`, title: `共 ${work.pageCount} 页` }));
+    if (work.hasArchives === true) {
+      const archiveNames = Array.isArray(work.archiveNames) ? work.archiveNames.filter((x) => typeof x === 'string' && x) : [];
+      const archiveTitle = `含图包${archiveNames.length ? `：${archiveNames.join('、')}` : ''}（保存时自动解压提取 zip/cbz 内图片，与直出图去重）`;
+      thumb.appendChild(el('span', { className: 'sub-thumb-archive', text: Number(work.archiveCount) > 1 ? `含图包 ×${work.archiveCount}` : '含图包', title: archiveTitle, 'aria-label': archiveTitle }));
+    }
   }
   const savedBadge = el('span', { className: 'sub-thumb-saved', text: '已保存' });
   savedBadge.hidden = !(work.saved || work.saveState === 'saved');
@@ -928,6 +1035,7 @@ function renderSubCard(work) {
   const metaBits = [];
   if (work.author) metaBits.push(work.author);
   if (Number(work.pageCount) > 0) metaBits.push(`${work.pageCount} 页`);
+  else if (work.hasArchives) metaBits.push('含图包');
   const meta = el('div', { className: 'sub-card-meta' }, [subSourceBadge(work.source, work.serviceName, work.service, 'small'), el('span', { text: metaBits.join(' · ') })]);
   if (work.sourceUrl) {
     const link = el('a', { href: work.sourceUrl, target: '_blank', rel: 'noopener noreferrer', text: '原作品页' });
@@ -944,10 +1052,15 @@ function renderSubCard(work) {
   btn.addEventListener('click', () => { likeWork(subState.activeId, work).catch(reportError); });
   const errBox = el('div', { className: 'sub-work-error', hidden: 'hidden' });
   const prog = el('div', { className: 'sub-work-progress', hidden: 'hidden' });
-  body.appendChild(el('div', { className: 'sub-card-foot' }, [prog, errBox, btn]));
+  const repairBtn = el('button', { type: 'button', className: 'btn sub-repair-btn', text: '补全图包', 'aria-label': `补全图包：${work.title || work.sourceId}`, hidden: 'hidden' });
+  repairBtn.addEventListener('click', (event) => {
+    event.stopPropagation();
+    repairWork(subState.activeId, work).catch(reportError);
+  });
+  body.appendChild(el('div', { className: 'sub-card-foot' }, [prog, errBox, repairBtn, btn]));
   card.appendChild(body);
   // 可保存且有图片页的作品：点卡片/封面打开详情灯箱（按钮、链接、R-18 揭示按钮不触发）；R-18 未揭示不能打开/不能请求 preview
-  const openable = !unsupported && (!r18 || revealed) && Number(work.pageCount) > 0;
+  const openable = !unsupported && (!r18 || revealed) && Number(work.pageCount) > 0 && Boolean(work.thumbUrl);
   if (openable) {
     thumb.classList.add('clickable');
     thumb.tabIndex = 0;
@@ -979,9 +1092,22 @@ function renderSubCard(work) {
     errBox.textContent = subErrorMessage(ui.error);
     errBox.title = errBox.textContent;
   }
-  if (ui.kind === 'busy' && ui.progress && ui.progress.total > 0) {
+  if (ui.kind === 'busy' && ui.phaseText) {
+    prog.hidden = false;
+    prog.textContent = ui.phaseText;
+  } else if (ui.kind === 'busy' && ui.progress && ui.progress.total > 0) {
     prog.hidden = false;
     prog.textContent = `进度 ${ui.progress.done}/${ui.progress.total}`;
+  }
+  if (work.saved && work.needsArchiveRepair && !work.repairing && ui.kind === 'saved') {
+    repairBtn.hidden = false;
+    repairBtn.disabled = false;
+    const repairErr = work.repairError || subState.likeErrors.get(work.sourceId);
+    if (repairErr && !ui.error) {
+      errBox.hidden = false;
+      errBox.textContent = subErrorMessage(repairErr);
+      errBox.title = errBox.textContent;
+    }
   }
   return card;
 }
@@ -989,6 +1115,22 @@ function renderSubCard(work) {
 function markWorkSaved(sourceId, result) {
   const work = subState.works.items.find((w) => w.sourceId === sourceId);
   if (!work) return;
+  // R58：图包补齐/新保存含图包完成后更新页数/图包标记（旧作品保留 saved=true；needsArchiveRepair→false）
+  if (result && result.archiveIncluded === true) {
+    work.archiveIncluded = true;
+    work.archivesIncluded = Array.isArray(result.archivesIncluded) ? result.archivesIncluded : [];
+    work.archiveCount = Number(result.archiveCount) || work.archivesIncluded.length || work.archiveCount || 0;
+    work.hasArchives = true;
+    work.needsArchiveRepair = false;
+    work.repairing = false;
+    work.repairError = null;
+    work.supported = true;
+    work.unsupportedReason = null;
+    if (Number(result.pageCount) > 0) work.pageCount = Number(result.pageCount);
+  }
+  if (result && result.repaired === true) work.repaired = true;
+  work.repairing = false;
+  work.repairError = null;
   const pageCount = Number(work.pageCount) || 0;
   work.saved = true;
   work.liked = true;
@@ -1010,6 +1152,7 @@ function savedWorkInfo(subId, sourceId, result, profile) {
     sourceId,
     subscriptionId: subId,
     profileId: profile || state.profile,
+    repaired: result?.repaired === true,
   };
 }
 
@@ -1071,6 +1214,67 @@ async function likeWork(subId, work) {
   }
 }
 
+/** R58：用户手动触发已保存旧作品补齐图包（POST like ?force=1，异步 job；不自动批量、不自动 like 新作品/不关灯箱/不播放） */
+async function repairWork(subId, work) {
+  const sourceId = work?.sourceId;
+  if (!subId || !sourceId) return;
+  if (subState.pending.get(sourceId) === 'posting') return;
+  const existingJob = subState.workJobs.get(sourceId);
+  if (existingJob && existingJob.repair === true && (existingJob.status === 'queued' || existingJob.status === 'running')) return;
+  const profile = state.profile;
+  subState.workTitles.set(sourceId, work.title || `作品 ${sourceId}`);
+  subState.likeErrors.delete(sourceId);
+  work.repairError = null;
+  work.repairing = true;
+  subState.pending.set(sourceId, 'posting');
+  updateSubCardState(sourceId);
+  try {
+    const res = await apiFetch(`/api/subscriptions/${encodeURIComponent(subId)}/works/${encodeURIComponent(sourceId)}/like?force=1`, {
+      method: 'POST',
+      body: { force: true, allowR18: work.isR18 === true },
+    });
+    if (profile !== state.profile) return;
+    subState.pending.delete(sourceId);
+    if (res && res.saved) {
+      work.repairing = false;
+      if (res.archiveIncluded === true) {
+        work.archiveIncluded = true;
+        work.needsArchiveRepair = false;
+        work.archivesIncluded = Array.isArray(res.archivesIncluded) ? res.archivesIncluded : work.archivesIncluded || [];
+        if (Number(res.pageCount) > 0) work.pageCount = Number(res.pageCount);
+        work.saved = true;
+        work.saveState = 'saved';
+      } else if (res.needsArchiveRepair !== true) {
+        work.needsArchiveRepair = false;
+      }
+      updateSubCardState(sourceId);
+      if (res.needsArchiveRepair !== true) toast(res.archiveIncluded ? '图包已完整，无需补全' : '该作品没有可补全的图包', 'ok');
+      return;
+    }
+    if (res && res.job) {
+      const job = { ...res.job, repair: true };
+      subState.workJobs.set(sourceId, job);
+      work.repairing = true;
+      work.repairError = null;
+      if (Number.isFinite(Number(job.progress?.total)) && Number(job.progress.total) > 0 && Number(work.pageCount) === 0) work.pageCount = Number(job.progress.total);
+      updateSubCardState(sourceId);
+      startSaveJobPolling(subId, res.jobId || res.job.id, sourceId, profile);
+      return;
+    }
+    work.repairing = false;
+    updateSubCardState(sourceId);
+  } catch (err) {
+    if (profile !== state.profile) return;
+    subState.pending.delete(sourceId);
+    work.repairing = false;
+    const e = { code: err.code || '', message: err.message || '补全图包失败' };
+    work.repairError = e;
+    subState.likeErrors.set(sourceId, e);
+    updateSubCardState(sourceId);
+    toast(`补全图包失败：${subErrorMessage(e)}`, 'error');
+  }
+}
+
 function startSaveJobPolling(subId, jobId, sourceId, profile) {
   if (!jobId) return;
   const oldTimer = subState.jobTimers.get(jobId);
@@ -1085,7 +1289,10 @@ function startSaveJobPolling(subId, jobId, sourceId, profile) {
       if (profile !== state.profile) return;
       if (err.status === 404) {
         subState.workJobs.delete(sourceId);
-        subState.likeErrors.set(sourceId, { code: 'job_lost', message: '保存任务记录已丢失（服务可能已重启），请重试保存' });
+        const lostErr = { code: 'job_lost', message: '保存任务记录已丢失（服务可能已重启），请重试保存' };
+        const w = subState.works.items.find((x) => x.sourceId === sourceId);
+        if (w && w.saved) { w.repairing = false; w.repairError = lostErr; }
+        subState.likeErrors.set(sourceId, lostErr);
         updateSubCardState(sourceId);
         return;
       }
@@ -1096,31 +1303,65 @@ function startSaveJobPolling(subId, jobId, sourceId, profile) {
     }
     if (profile !== state.profile) return;
     if (!job || job.status === 'queued' || job.status === 'running') {
-      if (job) { subState.workJobs.set(sourceId, job); updateSubCardState(sourceId); }
+      if (job) {
+        subState.workJobs.set(sourceId, job);
+        const w = subState.works.items.find((x) => x.sourceId === sourceId);
+        if (w && job.repair === true) w.repairing = true;
+        updateSubCardState(sourceId);
+      }
       const timer = setTimeout(tick, 800);
       subState.jobTimers.set(jobId, timer);
       return;
     }
     if (job.status === 'done') {
       const result = job.result || { saved: true, inLibrary: true, workId: job.workId, progress: job.progress };
+      const wasRepair = job.repair === true || result.repaired === true;
+      const work = subState.works.items.find((w) => w.sourceId === sourceId);
       markWorkSaved(sourceId, result);
-      updateSubCardState(sourceId);
-      // R56：全局保存提示条 + 可靠壁纸库刷新（即使当前在订阅视图/灯箱仍开着也更新主库数据）
+      // R58：图包补齐/新保存含图包完成 → 更新卡片页数/图包徽标（重新渲染订阅列表中的卡片，保持灯箱打开并刷新其元信息）
+      if (result.archiveIncluded === true || wasRepair) {
+        if (!subState.works.loading) renderSubDetail();
+        if (subState.preview.open && subState.preview.work && subState.preview.work.sourceId === sourceId) {
+          updateSubWorkModalMeta();
+          updateSubWorkModalPage();
+        }
+      } else {
+        updateSubCardState(sourceId);
+      }
+      updateSubPreviewLike();
+      // R56：全局保存提示条 + 可靠壁纸库刷新（即使当前在订阅视图/灯箱仍开着也更新主库数据）；R58 修复成功用「已补全图包」
       refreshLibraryAfterSave(savedWorkInfo(subId, sourceId, result, profile));
+      if (wasRepair && result.repaired === true) toast(`图包已补全：${work?.title || subState.workTitles.get(sourceId) || sourceId}（共 ${result.pageCount || work?.pageCount || '?'} 页）`, 'ok');
       return;
     }
     if (job.status === 'failed') {
-      subState.workJobs.set(sourceId, job);
       const work = subState.works.items.find((w) => w.sourceId === sourceId);
+      const e = job.error || { code: 'download_failed', message: '保存失败' };
+      if (job.repair === true || (work && work.saved === true && work.repairing === true)) {
+        // R58：修复失败保留旧已保存作品（不把 saved 置 false）；展示本地化错误并恢复「补全图包」按钮
+        subState.workJobs.delete(sourceId);
+        subState.likeErrors.set(sourceId, e);
+        if (work) {
+          work.repairing = false;
+          work.repairError = e;
+          work.saved = true;
+          work.saveState = 'saved';
+          work.inLibrary = true;
+          work.progress = Number(work.pageCount) > 0 ? { done: Number(work.pageCount), total: Number(work.pageCount) } : work.progress || null;
+        }
+        updateSubCardState(sourceId);
+        toast(`补全图包失败：${subErrorMessage(e)}`, 'error');
+        return;
+      }
+      subState.workJobs.set(sourceId, job);
       if (work) {
         work.saveState = 'failed';
         work.saved = false;
         work.inLibrary = false;
-        work.error = job.error || { code: 'download_failed', message: '保存失败' };
+        work.error = e;
         work.progress = job.progress || null;
       }
       updateSubCardState(sourceId);
-      const e = job.error || { code: 'download_failed', message: '保存失败' };
       toast(`保存失败：${subErrorMessage(e)}`, 'error');
       return;
     }

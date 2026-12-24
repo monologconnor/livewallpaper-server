@@ -2439,3 +2439,83 @@ main {
     font-size: 12px;
   }
 }
+
+/* ---------------------------------------------------------------- R58：图包（zip/cbz）徽标/占位/修复按钮/阶段进度 */
+.sub-thumb-archive-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  height: 100%;
+  color: var(--text-secondary);
+  font-size: 12px;
+  text-align: center;
+  padding: 10px;
+}
+.sub-thumb-archive-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 10px;
+  border: 1px solid var(--border-accent, var(--border-default));
+  border-radius: var(--radius-sm);
+  background: var(--surface-accent-tint, rgba(88, 166, 255, 0.12));
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.5px;
+}
+.sub-thumb-archive-title {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+.sub-thumb > .sub-thumb-archive {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  z-index: 4;
+  padding: 2px 7px;
+  border: 1px solid var(--border-accent, var(--border-default));
+  border-radius: var(--radius-sm);
+  background: var(--overlay-media-chip, rgba(8, 10, 14, 0.72));
+  color: var(--overlay-media-text, #fff);
+  font-size: 11px;
+  letter-spacing: 0.2px;
+  pointer-events: none;
+}
+.sub-work-archive-badge {
+  padding: 1px 6px;
+  border: 1px solid var(--border-accent, var(--border-default));
+  border-radius: var(--radius-sm);
+  background: var(--surface-accent-tint, rgba(88, 166, 255, 0.12));
+  color: var(--text-primary);
+  font-size: 11px;
+}
+.sub-repair-btn {
+  flex: none;
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.sub-repair-btn[hidden] {
+  display: none;
+}
+.sub-card-foot .sub-repair-btn {
+  margin-left: auto;
+}
+.sub-card-foot .sub-like-btn {
+  flex: 1 1 auto;
+}
+.sub-work-action-buttons {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.sub-work-action-buttons .sub-repair-btn {
+  min-height: 34px;
+  padding: 5px 12px;
+}

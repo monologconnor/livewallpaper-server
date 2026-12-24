@@ -748,8 +748,11 @@ function renderSavedToast() {
   }
   const target = st.items[0];
   if (st.items.length === 1) {
-    text.textContent = `已落盘到壁纸库：${target.title || target.workId} · `;
+    text.textContent = `${target.repaired ? '已补全图包' : '已落盘到壁纸库'}：${target.title || target.workId} · `;
     text.title = target.title || target.workId;
+  } else if (st.items.every((item) => item.repaired === true)) {
+    text.textContent = `已补全图包 ${st.items.length} 个作品 · `;
+    text.title = st.items.map((item) => item.title || item.workId).join('、');
   } else {
     text.textContent = `已落盘 ${st.items.length} 个作品 · `;
     text.title = st.items.map((item) => item.title || item.workId).join('、');
@@ -778,7 +781,7 @@ function notifyLibrarySaved(info) {
   const workId = String(info.workId);
   const existing = st.items.findIndex((item) => item.workId === workId);
   if (existing >= 0) st.items.splice(existing, 1);
-  st.items.unshift({ workId, title: String(info.title || info.workId), at: Date.now() });
+  st.items.unshift({ workId, title: String(info.title || info.workId), repaired: info.repaired === true, at: Date.now() });
   if (st.items.length > 50) st.items.length = 50;
   if (st.locating) st.locateToken += 1;
   st.locating = false;
