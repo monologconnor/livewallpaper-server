@@ -787,6 +787,8 @@ function renderSavedToast() {
     viewBtn.textContent = st.locating ? '定位中…' : '查看';
   }
   showSavedToastElement();
+  // R59.2：saved-toast 显示时也按当前选择条高度重新 apply，防止先出现 toast 后选择条换行时使用旧值
+  scheduleSelectionBarMetrics();
 }
 
 function hideSavedToast() {
@@ -1494,17 +1496,64 @@ function clearSelection() {
   renderSelectionBar();
 }
 
+// R59.2：选择条高度随窗口 resize/旋转/换行动态变化；ResizeObserver + resize/orientationchange/visualViewport 重新测量，
+// 仅当 --selection-bar-offset 实际变化才写 CSS 变量；rAF 合并同一帧多次触发；退出选择模式清理变量。
+let selectionBarRaf = 0;
+let selectionBarObserver = null;
+let lastSelectionBarOffset = '';
+function syncSelectionBarOffset() {
+  if (selectionBarRaf) { cancelAnimationFrame(selectionBarRaf); selectionBarRaf = 0; }
+  const bar = $('selection-bar');
+  const active = document.body.classList.contains('selection-mode') && bar && !bar.hidden;
+  if (!active) {
+    if (lastSelectionBarOffset !== '') {
+      document.documentElement.style.removeProperty('--selection-bar-offset');
+      lastSelectionBarOffset = '';
+    }
+    return;
+  }
+  const rect = bar.getBoundingClientRect();
+  if (!rect || rect.height <= 0) return;
+  const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
+  // clamp 合理范围：保持原规则 height+16(底距)+12(间隙)；极端矮视口中最多到视口高度-64px，避免 toast 被顶出屏幕
+  const offset = Math.max(0, Math.min(Math.ceil(rect.height) + 16 + 12, Math.max(0, viewportHeight - 64)));
+  const next = `${offset}px`;
+  if (next !== lastSelectionBarOffset) {
+    document.documentElement.style.setProperty('--selection-bar-offset', next);
+    lastSelectionBarOffset = next;
+  }
+}
+function scheduleSelectionBarMetrics() {
+  if (selectionBarRaf) return;
+  selectionBarRaf = requestAnimationFrame(() => {
+    selectionBarRaf = 0;
+    syncSelectionBarOffset();
+  });
+}
+function setupSelectionBarMetrics() {
+  if (selectionBarObserver) return;
+  const bar = $('selection-bar');
+  if (!bar) return;
+  if (typeof ResizeObserver === 'function') {
+    // 观察选择条自身：桌面↔390 换行/内容增减/resize 引起高度变化都会回调；CSS 变量只影响 saved-toast 的 bottom，不会反过来改选择条布局
+    selectionBarObserver = new ResizeObserver(() => scheduleSelectionBarMetrics());
+    selectionBarObserver.observe(bar);
+  }
+  window.addEventListener('resize', scheduleSelectionBarMetrics, { passive: true });
+  window.addEventListener('orientationchange', scheduleSelectionBarMetrics, { passive: true });
+  if (window.visualViewport && typeof window.visualViewport.addEventListener === 'function') {
+    window.visualViewport.addEventListener('resize', scheduleSelectionBarMetrics, { passive: true });
+  }
+}
+
 function renderSelectionBar() {
   const bar = $('selection-bar');
   const count = state.selected.size;
   $('selected-count').textContent = String(count);
   bar.hidden = count === 0;
   document.body.classList.toggle('selection-mode', count > 0);
-  // R59.1：选择条实际高度（桌面/390 换行时不同）写入 CSS 变量，saved-toast 在选择模式上移到条上方不重叠
-  if (count > 0) {
-    const rect = bar.getBoundingClientRect();
-    if (rect.height > 0) document.documentElement.style.setProperty('--selection-bar-offset', `${Math.ceil(rect.height) + 16 + 12}px`);
-  }
+  // R59.2：同步在 rAF/ResizeObserver/window resize/orientationchange/visualViewport 中重新测量；退出选择模式时清理变量
+  scheduleSelectionBarMetrics();
   const del = $('btn-delete-selected');
   if (del) { del.textContent = `删除所选 (${count})`; del.disabled = count === 0; }
   if (count > 0) renderAddTargets();
@@ -2059,6 +2108,8 @@ function bindEvents() {
   // R56：全局保存提示条（非模态 popover，不抢焦点）与刷新失败重试
   if ($('btn-saved-toast-view')) $('btn-saved-toast-view').addEventListener('click', () => { viewSavedToastTarget().catch(reportError); });
   if ($('btn-saved-toast-close')) $('btn-saved-toast-close').addEventListener('click', () => hideSavedToast());
+  // R59.2：选择条高度动态测量（ResizeObserver + resize/orientationchange/visualViewport）
+  setupSelectionBarMetrics();
   // R59：下载队列抽屉 / 更新提示 / 批量删除确认 / 自动同步轮询
   if ($('btn-queue')) $('btn-queue').addEventListener('click', () => { if (state.queue.open) closeQueuePanel(); else openQueuePanel(); });
   if ($('btn-queue-close')) $('btn-queue-close').addEventListener('click', closeQueuePanel);
