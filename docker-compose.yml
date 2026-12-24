@@ -40,6 +40,11 @@ services:
       KEMONO_TIMEOUT_MS: "${KEMONO_TIMEOUT_MS:-}"
       KEMONO_IMAGE_TIMEOUT_MS: "${KEMONO_IMAGE_TIMEOUT_MS:-}"
       KEMONO_ARCHIVE_TIMEOUT_MS: "${KEMONO_ARCHIVE_TIMEOUT_MS:-}"
+      # R59 队列上限/并发可按需透传（留空用默认：SAVE_QUEUE_MAX=200、KEMONO_MAX_CONCURRENCY=3、PIXIV_MAX_CONCURRENCY=2）
+      SAVE_QUEUE_MAX: "${SAVE_QUEUE_MAX:-}"
+      PIXIV_SAVE_QUEUE_MAX: "${PIXIV_SAVE_QUEUE_MAX:-}"
+      KEMONO_MAX_CONCURRENCY: "${KEMONO_MAX_CONCURRENCY:-}"
+      PIXIV_MAX_CONCURRENCY: "${PIXIV_MAX_CONCURRENCY:-}"
       # 可选：站点模式（pawchive|kemono；未设按 base 主机自动：pawchive.pw→pawchive，其余→旧兼容）；mock/镜像可用
       # KEMONO_SITE: "${KEMONO_SITE:-}"
       # 可选：测试/自建镜像/旧站兼容时覆盖上游；生产保持注释（默认 https://pawchive.pw）
