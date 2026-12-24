@@ -26,6 +26,14 @@ const state = {
   addTargetId: null,
   view: 'wallpapers',
   askTokenBusy: false,
+  /** R56：保存成功后的壁纸库刷新管理器（合并并发保存、自动重试、dirty 补刷；不静默吞失败） */
+  libraryRefresh: { dirty: false, running: false, pending: false, failures: 0, lastError: null, promise: null, lastSuccessAt: 0 },
+  wallpaperLoadToken: 0,
+  healthLoadToken: 0,
+  /** R56：全局保存提示条（聚合连续保存）与定位高亮 */
+  savedToast: { items: [], timer: 0, locating: false, locateToken: 0 },
+  highlightWorkId: null,
+  highlightTimer: 0,
 };
 
 const TYPE_LABEL = { Img: '图片', Video: '视频', AnimatedImg: '动图', Work: '作品' };
@@ -286,7 +294,12 @@ async function loadConfig() {
 }
 
 async function loadHealth() {
-  state.health = await apiFetch('/api/health');
+  const token = ++state.healthLoadToken;
+  const profile = state.profile;
+  const data = await apiFetch('/api/health');
+  // 迟到/旧 profile 的 health 响应不得覆盖更新的计数（避免并发 wallpapers+health 时顶部显示旧数量）
+  if (token !== state.healthLoadToken || profile !== state.profile) return false;
+  state.health = data;
   const profileName = state.health.profile && state.health.profile.name ? state.health.profile.name : state.profile;
   const parts = [
     `v${state.health.version}`,
@@ -296,6 +309,7 @@ async function loadHealth() {
     `Profile：${profileName}`,
   ];
   $('server-stat').textContent = parts.join(' · ');
+  return true;
 }
 
 /** 重新加载当前 Profile 的配置/健康/壁纸/播放列表 */
@@ -352,6 +366,18 @@ async function loadProfiles() {
 /** 清空与上一个 Profile 相关的 UI 状态（选中/打开详情/预览/分页/根筛选） */
 function clearProfileUiState() {
   clearSelection();
+  // 取消旧 Profile 的刷新/定位/提示；旧 in-flight 响应靠 token/profile 校验丢弃
+  state.wallpaperLoadToken += 1;
+  state.healthLoadToken += 1;
+  state.libraryRefresh = { dirty: false, running: false, pending: false, failures: 0, lastError: null, promise: null, lastSuccessAt: 0 };
+  renderLibraryRefreshStatus();
+  state.savedToast.locateToken += 1;
+  clearTimeout(state.savedToast.timer);
+  state.savedToast = { items: [], timer: 0, locating: false, locateToken: state.savedToast.locateToken };
+  hideSavedToastElement();
+  clearTimeout(state.highlightTimer);
+  state.highlightTimer = 0;
+  state.highlightWorkId = null;
   state.activePlaylistId = null;
   state.addTargetId = null;
   state.query.page = 1;
@@ -554,6 +580,8 @@ function renderRootFilter() {
 }
 
 async function loadWallpapers() {
+  const token = ++state.wallpaperLoadToken;
+  const profile = state.profile;
   const params = new URLSearchParams();
   if (state.query.q) params.set('q', state.query.q);
   if (state.query.type) params.set('type', state.query.type);
@@ -562,9 +590,320 @@ async function loadWallpapers() {
   params.set('size', String(state.query.size));
 
   const data = await apiFetch(`/api/wallpapers?${params.toString()}`);
+  // 并发筛选/刷新/切 Profile：只接受最后一次请求（及当前 Profile）的响应；失败时调用方保留上一次成功数据
+  if (token !== state.wallpaperLoadToken || profile !== state.profile) return false;
   state.wallpapers = data;
   state.query.page = data.page;
   renderGrid();
+  return true;
+}
+
+// ---------------------------------------------------------------- R56：保存后壁纸库刷新 / 保存提示条
+
+const LIBRARY_REFRESH_RETRY_DELAYS_MS = [350, 900];
+const SAVED_TOAST_AUTO_HIDE_MS = 12000;
+
+function renderLibraryRefreshStatus() {
+  const lr = state.libraryRefresh;
+  const box = $('library-refresh-status');
+  const text = $('library-refresh-text');
+  const btn = $('btn-library-refresh-retry');
+  if (!box) return;
+  if (!lr.dirty || !lr.lastError) {
+    box.hidden = true;
+    if (text) text.textContent = '';
+    if (btn) btn.disabled = false;
+    return;
+  }
+  box.hidden = false;
+  if (text) text.textContent = lr.running ? `壁纸库刷新失败，正在自动重试…（已失败 ${lr.failures} 次）` : '壁纸库刷新失败，点击重试';
+  if (btn) btn.disabled = lr.running;
+}
+
+/** 串行合并刷新壁纸库 + health；失败保留旧数据并自动重试 2 次（350ms、900ms），仍失败则 dirty + 重试条 */
+function runLibraryRefreshCycle() {
+  const lr = state.libraryRefresh;
+  if (lr.running) {
+    lr.pending = true;
+    return lr.promise;
+  }
+  const profile = state.profile;
+  lr.running = true;
+  lr.pending = false;
+  lr.failures = 0;
+  lr.lastError = null;
+  renderLibraryRefreshStatus();
+  lr.promise = (async () => {
+    while (true) {
+      let err = null;
+      try {
+        await loadWallpapers();
+        await loadHealth();
+      } catch (e) {
+        err = e;
+      }
+      if (profile !== state.profile) {
+        lr.running = false;
+        return false;
+      }
+      if (!err) {
+        lr.dirty = false;
+        lr.failures = 0;
+        lr.lastError = null;
+        lr.lastSuccessAt = Date.now();
+        renderLibraryRefreshStatus();
+        if (lr.pending) {
+          lr.pending = false;
+          continue;
+        }
+        lr.running = false;
+        return true;
+      }
+      lr.dirty = true;
+      lr.failures += 1;
+      lr.lastError = { message: String(err?.message || '刷新失败').slice(0, 200), code: err?.code || '' };
+      renderLibraryRefreshStatus();
+      if (lr.failures <= LIBRARY_REFRESH_RETRY_DELAYS_MS.length) {
+        await new Promise((resolve) => setTimeout(resolve, LIBRARY_REFRESH_RETRY_DELAYS_MS[lr.failures - 1]));
+        if (profile !== state.profile) {
+          lr.running = false;
+          return false;
+        }
+        continue;
+      }
+      // 自动重试用尽；若期间又有新保存请求，合并为新一轮重试；否则保持 dirty 等用户重试/切回主页/窗口回前台
+      if (lr.pending) {
+        lr.pending = false;
+        lr.failures = 0;
+        continue;
+      }
+      lr.running = false;
+      renderLibraryRefreshStatus();
+      return false;
+    }
+  })();
+  return lr.promise;
+}
+
+/** 保存成功/手动请求刷新：in-flight 时只记 pending（合并多次保存，当前轮成功后补跑最后一轮） */
+function requestLibraryRefresh() {
+  const lr = state.libraryRefresh;
+  lr.dirty = true;
+  if (lr.running) {
+    lr.pending = true;
+    return lr.promise;
+  }
+  return runLibraryRefreshCycle();
+}
+
+/** 手动重试（重试条按钮）/ dirty 补刷（切回壁纸页、窗口回前台） */
+function retryLibraryRefresh() {
+  const lr = state.libraryRefresh;
+  if (lr.running) {
+    lr.pending = true;
+    return lr.promise;
+  }
+  lr.failures = 0;
+  lr.dirty = true;
+  lr.lastError = null;
+  renderLibraryRefreshStatus();
+  return runLibraryRefreshCycle();
+}
+
+function ensureLibraryFresh() {
+  const lr = state.libraryRefresh;
+  if (!lr.dirty && !lr.running) return Promise.resolve(true);
+  if (lr.running) return lr.promise;
+  return retryLibraryRefresh();
+}
+
+function showSavedToastElement() {
+  const node = $('saved-toast');
+  if (!node) return;
+  node.hidden = false;
+  if (typeof node.showPopover === 'function') {
+    try {
+      if (!node.matches(':popover-open')) node.showPopover();
+    } catch { /* fallback: 普通 fixed 提示条 */ }
+  }
+}
+
+function hideSavedToastElement() {
+  const node = $('saved-toast');
+  if (!node) return;
+  if (typeof node.hidePopover === 'function') {
+    try { if (node.matches(':popover-open')) node.hidePopover(); } catch { /* ignore */ }
+  }
+  node.hidden = true;
+}
+
+function renderSavedToast() {
+  const st = state.savedToast;
+  const text = $('saved-toast-text');
+  const viewBtn = $('btn-saved-toast-view');
+  if (!text) return;
+  if (st.items.length === 0) {
+    hideSavedToastElement();
+    return;
+  }
+  const target = st.items[0];
+  if (st.items.length === 1) {
+    text.textContent = `已落盘到壁纸库：${target.title || target.workId} · `;
+    text.title = target.title || target.workId;
+  } else {
+    text.textContent = `已落盘 ${st.items.length} 个作品 · `;
+    text.title = st.items.map((item) => item.title || item.workId).join('、');
+  }
+  if (viewBtn) {
+    viewBtn.disabled = st.locating;
+    viewBtn.textContent = st.locating ? '定位中…' : '查看';
+  }
+  showSavedToastElement();
+}
+
+function hideSavedToast() {
+  const st = state.savedToast;
+  clearTimeout(st.timer);
+  st.timer = 0;
+  st.items = [];
+  st.locating = false;
+  renderSavedToast();
+}
+
+/** 由订阅 like 落盘完成（立即 saved 或 job done）调用；聚合连续保存为「已落盘 N 个作品」 */
+function notifyLibrarySaved(info) {
+  if (!info || !info.workId) return;
+  if (info.profileId && info.profileId !== state.profile) return;
+  const st = state.savedToast;
+  const workId = String(info.workId);
+  const existing = st.items.findIndex((item) => item.workId === workId);
+  if (existing >= 0) st.items.splice(existing, 1);
+  st.items.unshift({ workId, title: String(info.title || info.workId), at: Date.now() });
+  if (st.items.length > 50) st.items.length = 50;
+  if (st.locating) st.locateToken += 1;
+  st.locating = false;
+  renderSavedToast();
+  clearTimeout(st.timer);
+  st.timer = setTimeout(() => { st.timer = 0; if (!st.locating) hideSavedToast(); }, SAVED_TOAST_AUTO_HIDE_MS);
+}
+
+function highlightSavedWork(workId) {
+  clearTimeout(state.highlightTimer);
+  state.highlightWorkId = workId;
+  const cards = [...$('grid').querySelectorAll('.card')];
+  for (const c of cards) c.classList.toggle('highlight', c.dataset.id === workId);
+  const card = cards.find((c) => c.dataset.id === workId);
+  if (card) {
+    try { card.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch { try { card.scrollIntoView(); } catch { /* ignore */ } }
+    try { card.focus({ preventScroll: true }); } catch { /* ignore */ }
+  }
+  state.highlightTimer = setTimeout(() => {
+    if (state.highlightWorkId !== workId) return;
+    state.highlightWorkId = null;
+    for (const c of $('grid').querySelectorAll('.card.highlight')) c.classList.remove('highlight');
+  }, 8000);
+}
+
+async function findSavedWorkIndex(workId, { q = '', type = '', root = '' } = {}) {
+  const size = 200;
+  let page = 1;
+  for (let guard = 0; guard < 500; guard += 1) {
+    const params = new URLSearchParams();
+    if (q) params.set('q', q);
+    if (type) params.set('type', type);
+    if (root) params.set('root', root);
+    params.set('page', String(page));
+    params.set('size', String(size));
+    const data = await apiFetch(`/api/wallpapers?${params.toString()}`);
+    const items = Array.isArray(data.items) ? data.items : [];
+    const idx = items.findIndex((item) => item.id === workId);
+    if (idx >= 0) return (page - 1) * size + idx;
+    if (items.length === 0 || page * size >= Number(data.total || 0)) return -1;
+    page += 1;
+  }
+  return -1;
+}
+
+async function revealSavedWork(target, { profile, token } = {}) {
+  const workId = target && target.workId;
+  if (!workId) return false;
+  const alive = () => profile === state.profile && token === state.savedToast.locateToken;
+  showView('wallpapers'); // 不自动关闭灯箱/不自动播放
+  await ensureLibraryFresh();
+  if (!alive()) return false;
+  const refreshAndFind = async (query) => {
+    const idx = await findSavedWorkIndex(workId, query);
+    if (idx < 0) return -1;
+    const size = Number(state.query.size) || 60;
+    const desiredPage = Math.floor(idx / size) + 1;
+    if (desiredPage !== state.query.page || !state.wallpapers.items.some((item) => item.id === workId)) {
+      state.query.page = desiredPage;
+      await loadWallpapers();
+    }
+    return state.wallpapers.items.some((item) => item.id === workId) ? idx : -1;
+  };
+  let idx = -1;
+  if (state.wallpapers.items.some((item) => item.id === workId)) {
+    idx = 0;
+  } else {
+    // 1) 优先保留当前搜索/类型/root 筛选，在过滤后的分页中定位（必要时翻到目标页）
+    try { idx = await refreshAndFind({ q: state.query.q, type: state.query.type, root: state.query.root }); } catch { idx = -1; }
+    if (!alive()) return false;
+    if (idx < 0) {
+      // 2) 当前筛选不包含该 Work（或搜索词/类型/root 过滤掉）→ 清空搜索/类型/root 后在全库定位
+      if (state.query.q || state.query.type || state.query.root) {
+        state.query.q = '';
+        state.query.type = '';
+        state.query.root = '';
+        state.query.page = 1;
+        if ($('search')) $('search').value = '';
+        if ($('type-filter')) $('type-filter').value = '';
+        if ($('root-filter')) $('root-filter').value = '';
+        renderRootFilter();
+      }
+      try { idx = await refreshAndFind({}); } catch { idx = -1; }
+      if (!alive()) return false;
+      if (idx < 0) {
+        // 3) 索引仍未含该 Work（例如保存后 rescan 曾失败/索引滞后）：强制扫描一次再定位
+        try {
+          await apiFetch('/api/scan', { method: 'POST' });
+          await requestLibraryRefresh();
+        } catch { /* fall through to failure feedback */ }
+        if (!alive()) return false;
+        try { idx = await refreshAndFind({}); } catch { idx = -1; }
+        if (!alive()) return false;
+      }
+    }
+  }
+  if (idx < 0 || !state.wallpapers.items.some((item) => item.id === workId)) return false;
+  highlightSavedWork(workId);
+  return true;
+}
+
+async function viewSavedToastTarget() {
+  const st = state.savedToast;
+  if (st.locating || st.items.length === 0) return;
+  const target = st.items[0];
+  const profile = state.profile;
+  const token = ++st.locateToken;
+  st.locating = true;
+  renderSavedToast();
+  try {
+    const ok = await revealSavedWork(target, { profile, token });
+    if (profile !== state.profile || token !== st.locateToken) return;
+    if (ok) {
+      hideSavedToast();
+    } else {
+      st.locating = false;
+      renderSavedToast();
+      toast('未找到刚保存的作品，壁纸库可能仍在刷新，请稍后重试', 'error');
+    }
+  } catch (err) {
+    if (profile !== state.profile || token !== st.locateToken) return;
+    st.locating = false;
+    renderSavedToast();
+    toast(`查看已保存作品失败：${err?.message || '请稍后重试'}`, 'error');
+  }
 }
 
 /** 播放列表元数据刷新；reloadDetail=false 时不动当前详情 */
@@ -657,7 +996,7 @@ function renderCard(wallpaper) {
     ? `${displayName}，作品，共 ${pageCount} 页${wallpaper.author ? `，作者 ${wallpaper.author}` : ''}`
     : `${wallpaper.name}，${TYPE_LABEL[wallpaper.type] || wallpaper.type}，${formatSize(wallpaper.size)}`;
   const card = el('figure', {
-    class: `card${selected ? ' selected' : ''}`,
+    class: `card${selected ? ' selected' : ''}${state.highlightWorkId === wallpaper.id ? ' highlight' : ''}`,
     tabindex: '0',
     role: 'button',
     'aria-label': ariaLabel,
@@ -1101,7 +1440,11 @@ function showView(view) {
     $('btn-subscriptions').classList.toggle('btn-primary', view === 'subscriptions');
     $('btn-subscriptions').setAttribute('aria-pressed', view === 'subscriptions' ? 'true' : 'false');
   }
-  if (view === 'wallpapers') hideHint();
+  if (view === 'wallpapers') {
+    hideHint();
+    // 从订阅页切回主页：若之前保存后刷新失败/保存期间未刷新成功（dirty）则补刷；不阻塞视图切换
+    if (state.libraryRefresh.dirty || state.libraryRefresh.running) ensureLibraryFresh().catch(() => {});
+  }
 }
 
 // ---------------------------------------------------------------- 设置
@@ -1363,6 +1706,11 @@ function bindEvents() {
     }
   });
 
+  // R56：全局保存提示条（非模态 popover，不抢焦点）与刷新失败重试
+  if ($('btn-saved-toast-view')) $('btn-saved-toast-view').addEventListener('click', () => { viewSavedToastTarget().catch(reportError); });
+  if ($('btn-saved-toast-close')) $('btn-saved-toast-close').addEventListener('click', () => hideSavedToast());
+  if ($('btn-library-refresh-retry')) $('btn-library-refresh-retry').addEventListener('click', () => { retryLibraryRefresh(); });
+
   $('btn-settings').addEventListener('click', openSettings);
   $('btn-add-root').addEventListener('click', () => $('roots-editor').appendChild(rootRow()));
   if ($('btn-net-proxy-save')) $('btn-net-proxy-save').addEventListener('click', () => saveNetworkProxy().catch(reportError));
@@ -1474,6 +1822,14 @@ function bindEvents() {
   });
   $('dlg-work').addEventListener('click', (event) => {
     if (event.target === $('dlg-work')) $('dlg-work').close();
+  });
+
+  // R56：窗口切回前台/标签可见时，若壁纸库 dirty（之前刷新失败或保存后未刷新成功）则补刷
+  window.addEventListener('focus', () => {
+    if (state.libraryRefresh.dirty) ensureLibraryFresh().catch(() => {});
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && state.libraryRefresh.dirty) ensureLibraryFresh().catch(() => {});
   });
 
   // 「/」快速聚焦搜索框

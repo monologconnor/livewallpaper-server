@@ -44,6 +44,8 @@ const subState = {
   jobTimers: new Map(),
   /** 作品详情灯箱：open/subId/work/index/loadSeq/opener/loading/error（不落盘、不自动 like） */
   preview: { open: false, subId: null, work: null, index: 0, loadSeq: 0, opener: null, loading: false, error: null },
+  /** R56：sourceId -> 标题（保存任务完成时即使已切走列表，也能给出「已落盘到壁纸库：标题」） */
+  workTitles: new Map(),
 };
 
 const SUB_LABELS = {
@@ -282,6 +284,7 @@ function resetSubscriptionsUi() {
   subState.workJobs.clear();
   subState.pending.clear();
   subState.likeErrors.clear();
+  subState.workTitles.clear();
   subState.addBusy = false;
   subState.refreshBusy = false;
   subState.detected = null;
@@ -999,12 +1002,28 @@ function markWorkSaved(sourceId, result) {
   subState.likeErrors.delete(sourceId);
 }
 
-function refreshLibraryAfterSave() {
-  // 不切换视图、不自动播放；仅刷新库数据，让「壁纸」页与顶部计数立刻出现新 Work
-  Promise.allSettled([
-    typeof loadWallpapers === 'function' ? loadWallpapers() : Promise.resolve(),
-    typeof loadHealth === 'function' ? loadHealth() : Promise.resolve(),
-  ]).catch(() => {});
+function savedWorkInfo(subId, sourceId, result, profile) {
+  const work = subState.works.items.find((w) => w.sourceId === sourceId);
+  return {
+    workId: result?.workId || work?.workId || '',
+    title: work?.title || subState.workTitles.get(sourceId) || `作品 ${sourceId}`,
+    sourceId,
+    subscriptionId: subId,
+    profileId: profile || state.profile,
+  };
+}
+
+function refreshLibraryAfterSave(info) {
+  // R56：不切换视图、不自动播放/不自动关灯箱。
+  // 全局提示条聚合本次/连续保存；壁纸库刷新交给 app.js 的合并管理器（串行 wallpapers→health、失败保留旧数据+自动重试+dirty 补刷）。
+  if (info && typeof notifyLibrarySaved === 'function') notifyLibrarySaved(info);
+  if (typeof requestLibraryRefresh === 'function') {
+    requestLibraryRefresh().catch((err) => { if (typeof reportError === 'function') reportError(err); });
+    return;
+  }
+  // 兼容旧 app.js（无管理器时）仍刷新且不静默吞错
+  Promise.all([typeof loadWallpapers === 'function' ? loadWallpapers() : Promise.resolve(), typeof loadHealth === 'function' ? loadHealth() : Promise.resolve()])
+    .catch((err) => { if (typeof reportError === 'function') reportError(err); });
 }
 
 async function likeWork(subId, work) {
@@ -1012,6 +1031,7 @@ async function likeWork(subId, work) {
   if (!subId) return;
   if (subState.pending.get(sourceId) === 'posting') return;
   const profile = state.profile;
+  subState.workTitles.set(sourceId, work.title || `作品 ${sourceId}`);
   subState.likeErrors.delete(sourceId);
   subState.pending.set(sourceId, 'posting');
   updateSubCardState(sourceId);
@@ -1025,8 +1045,7 @@ async function likeWork(subId, work) {
     if (res && res.saved) {
       markWorkSaved(sourceId, res);
       updateSubCardState(sourceId);
-      toast('已落盘到壁纸库', 'ok');
-      refreshLibraryAfterSave();
+      refreshLibraryAfterSave(savedWorkInfo(subId, sourceId, res, profile));
       // 刷新列表中的已保存状态（以及 inLibrary）
       const idx = subState.items.findIndex((s) => s.id === subId);
       if (idx >= 0) renderSubList();
@@ -1086,8 +1105,8 @@ function startSaveJobPolling(subId, jobId, sourceId, profile) {
       const result = job.result || { saved: true, inLibrary: true, workId: job.workId, progress: job.progress };
       markWorkSaved(sourceId, result);
       updateSubCardState(sourceId);
-      toast(result.alreadySaved ? '该作品已在壁纸库中' : '已落盘到壁纸库', 'ok');
-      refreshLibraryAfterSave();
+      // R56：全局保存提示条 + 可靠壁纸库刷新（即使当前在订阅视图/灯箱仍开着也更新主库数据）
+      refreshLibraryAfterSave(savedWorkInfo(subId, sourceId, result, profile));
       return;
     }
     if (job.status === 'failed') {

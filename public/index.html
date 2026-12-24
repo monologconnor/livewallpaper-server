@@ -57,6 +57,12 @@
     </div>
   </header>
 
+  <!-- R56：壁纸库刷新失败提示条（非模态，保留旧数据；可点击重试；自动重试时禁用按钮） -->
+  <div id="library-refresh-status" class="library-refresh-status" role="status" aria-live="polite" hidden>
+    <span id="library-refresh-text"></span>
+    <button id="btn-library-refresh-retry" class="btn" type="button">重试</button>
+  </div>
+
   <main>
     <!-- 壁纸网格 -->
     <section id="view-wallpapers" class="view" aria-label="壁纸列表">
@@ -299,6 +305,13 @@
       </div>
     </div>
   </dialog>
+
+  <!-- R56：全局保存提示条（非模态 popover，不抢焦点；聚合连续保存；「查看」切到壁纸页并定位高亮） -->
+  <div id="saved-toast" class="saved-toast" popover="manual" role="status" aria-live="polite" aria-atomic="true" hidden>
+    <span id="saved-toast-text" class="saved-toast-text"></span>
+    <button id="btn-saved-toast-view" class="btn btn-primary saved-toast-view" type="button">查看</button>
+    <button id="btn-saved-toast-close" class="btn btn-ghost saved-toast-close" type="button" aria-label="关闭保存提示" title="关闭保存提示">×</button>
+  </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
