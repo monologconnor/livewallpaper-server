@@ -37,8 +37,8 @@ const state = {
   /** R59：下载队列（后端真实队列；面板/pending 卡/取消/重排） */
   queue: { items: [], recent: [], activeJobId: null, runningCount: 0, queuedCount: 0, pendingCount: 0, maxQueue: 200, open: false, timer: 0, inFlight: false, lastHadPending: false },
   /** R59：壁纸库 revision 外部变更自动同步（轻量 health 轮询） */
-  librarySync: { lastRevision: null, lastCount: null, timer: 0, externalTimer: 0, suppressNoticeUntil: 0, checking: false, deleting: false },
-  updatedToast: { count: 0, timer: 0, locating: false },
+  librarySync: { lastRevision: null, lastCount: null, timer: 0, externalTimer: 0, suppressNoticeUntil: 0, checking: false, deleting: false, knownIds: null, knownOrderedIds: [], knownRevision: null },
+  updatedToast: { count: 0, timer: 0, locating: false, addedIds: [] },
   unlikeClear: { busy: false, target: null },
 };
 
@@ -317,8 +317,14 @@ async function loadHealth() {
   $('server-stat').textContent = parts.join(' · ');
   // R59：记录已看到的库版本/真实数量（供自动同步判定）；pending 占位不改变此基线
   if (Number.isFinite(Number(state.health.revision))) {
-    state.librarySync.lastRevision = Number(state.health.revision);
+    const newRevision = Number(state.health.revision);
+    state.librarySync.lastRevision = newRevision;
     state.librarySync.lastCount = Number(state.health.wallpaperCount) || 0;
+    // R59.3：同步真实 id 快照（自己保存/队列完成后的基线更新也吸收新 id，避免下次外部变更把它误判为新增）；
+    // 仅当 export.revision 与当前基线一致才吸收，若期间又有外部变更则留给下次轮询作为 addedIds 处理。
+    if (state.librarySync.knownIds === null || state.librarySync.knownRevision !== newRevision) {
+      await refreshKnownIdsFromExport({ onlyIfRevision: newRevision });
+    }
   }
   return true;
 }
@@ -403,8 +409,8 @@ function clearProfileUiState() {
   clearTimeout(state.librarySync.externalTimer);
   clearTimeout(state.updatedToast.timer);
   state.queue = { items: [], recent: [], activeJobId: null, runningCount: 0, queuedCount: 0, pendingCount: 0, maxQueue: 200, open: false, timer: 0, inFlight: false, lastHadPending: false };
-  state.updatedToast = { count: 0, timer: 0, locating: false };
-  state.librarySync = { lastRevision: null, lastCount: null, timer: 0, externalTimer: 0, suppressNoticeUntil: 0, checking: false, deleting: false };
+  state.updatedToast = { count: 0, timer: 0, locating: false, addedIds: [] };
+  state.librarySync = { lastRevision: null, lastCount: null, timer: 0, externalTimer: 0, suppressNoticeUntil: 0, checking: false, deleting: false, knownIds: null, knownOrderedIds: [], knownRevision: null };
   hideLibraryUpdatedToast();
   closeQueuePanel();
   renderQueueBadge();
@@ -1156,6 +1162,42 @@ async function pollQueue({ forceRefresh = false } = {}) {
   finally { state.queue.inFlight = false; scheduleQueuePoll(); }
 }
 
+// R59.3：维护当前 profile 真实壁纸 id 集合（来自 /api/export，与 WPF 当前全量同源）；用于精确追踪外部新增 ids
+async function refreshKnownIdsFromExport({ onlyIfRevision = null } = {}) {
+  const profile = state.profile;
+  try {
+    const exp = await apiFetch('/api/export');
+    if (profile !== state.profile) return null;
+    const expRev = Number(exp.revision);
+    // 只在 revision 与基线一致时吸收，避免把「尚未被 health 轮询发现的外部新增」提前并入 knownIds 导致漏提示
+    if (onlyIfRevision !== null && (!Number.isFinite(expRev) || expRev !== Number(onlyIfRevision))) return null;
+    if (onlyIfRevision !== null && Number(state.librarySync.lastRevision) !== Number(onlyIfRevision)) return null;
+    const real = (Array.isArray(exp.wallpapers) ? exp.wallpapers : []).filter((w) => w && !w.pending);
+    state.librarySync.knownIds = new Set(real.map((w) => w.id));
+    state.librarySync.knownOrderedIds = real.map((w) => w.id);
+    state.librarySync.knownRevision = Number.isFinite(expRev) ? expRev : state.librarySync.lastRevision;
+    return exp;
+  } catch { return null; }
+}
+/** 全量分页扫描：按当前列表顺序（含 pending 前置）找到真实壁纸位置，再换算为当前 size 的页号；不存在返回 null */
+async function findWallpaperPageById(id, size) {
+  const scanSize = 200;
+  let page = 1;
+  for (let guard = 0; guard < 500; guard += 1) {
+    const data = await apiFetch(`/api/wallpapers?page=${page}&size=${scanSize}`);
+    const items = Array.isArray(data.items) ? data.items : [];
+    if (items.length === 0) return null;
+    const idx = items.findIndex((w) => w && !w.pending && w.id === id);
+    if (idx >= 0) {
+      const absolutePosition = (page - 1) * scanSize + idx;
+      return Math.floor(absolutePosition / Math.max(1, Number(size) || 60)) + 1;
+    }
+    if (page * scanSize >= (Number(data.total) || 0)) return null;
+    page += 1;
+  }
+  return null;
+}
+
 // -------- 壁纸库 revision 轻量轮询（其它客户端/外部改动自动同步；自己 R56 保存/队列完成去重）
 async function refreshLibraryPreservingView() {
   await loadWallpapers();
@@ -1177,11 +1219,19 @@ async function pollLibraryRevision() {
     if (prevRev === null || prevCount === null) {
       state.librarySync.lastRevision = Number.isFinite(rev) ? rev : 0; state.librarySync.lastCount = count;
     } else if ((Number.isFinite(rev) && rev !== prevRev) || count !== prevCount) {
-      const added = count - prevCount;
-      const allowNotice = added > 0 && Date.now() > state.librarySync.suppressNoticeUntil && !state.queue.open;
-      // 保留 q/type/root/page；若当前页越界由 refreshLibraryPreservingView 回退有效页
+      // R59.3：revision 变化时抓当前 profile 全量 export，对比旧 knownIds 得到本次真实新增 ids（按服务端 relPath 顺序）
+      const exp = await apiFetch('/api/export');
+      if (profile !== state.profile) return;
+      const real = (Array.isArray(exp.wallpapers) ? exp.wallpapers : []).filter((w) => w && !w.pending);
+      const oldIds = state.librarySync.knownIds;
+      const addedIds = oldIds ? real.filter((w) => !oldIds.has(w.id)).map((w) => w.id) : [];
+      state.librarySync.knownIds = new Set(real.map((w) => w.id));
+      state.librarySync.knownOrderedIds = real.map((w) => w.id);
+      state.librarySync.knownRevision = Number.isFinite(Number(exp.revision)) ? Number(exp.revision) : rev;
+      const allowNotice = addedIds.length > 0 && Date.now() > state.librarySync.suppressNoticeUntil && !state.queue.open;
+      // 保留 q/type/root/page；若当前页越界由 refreshLibraryPreservingView 回退有效页（loadHealth 发现 knownRevision 已同步不会重复抓 export）
       await refreshLibraryPreservingView();
-      if (allowNotice && profile === state.profile) showLibraryUpdatedToast(added);
+      if (allowNotice && profile === state.profile) showLibraryUpdatedToast(addedIds.length, addedIds);
     }
   } catch { /* 轮询失败静默保留旧列表/旧提示状态；下轮退避 */ }
   finally {
@@ -1200,45 +1250,107 @@ function renderLibraryUpdatedToast() {
   const st = state.updatedToast;
   const show = Number(st.count) > 0 && !state.queue.open;
   const text = $('library-updated-text');
-  if (!show) { box.hidden = true; return; }
+  const viewBtn = $('btn-library-updated-view');
+  if (!show) {
+    box.hidden = true;
+    // 隐藏时复位按钮（否则定位完成后按钮残留 disabled，下次提示/测试都会异常）
+    if (viewBtn) { viewBtn.disabled = false; viewBtn.textContent = '查看最新'; }
+    return;
+  }
   if (text) text.textContent = `壁纸库已更新：新增 ${st.count} 个壁纸`;
+  if (viewBtn) { viewBtn.disabled = st.locating === true; viewBtn.textContent = st.locating ? '定位中…' : '查看最新'; }
   // R59.1：in-flow 提示行（位于顶栏/library-refresh-status 之后、main 之前）；不 popover、不 fixed，天然不遮顶栏与首卡
   box.hidden = false;
 }
-function showLibraryUpdatedToast(count) {
+function showLibraryUpdatedToast(count, addedIds = []) {
   const st = state.updatedToast;
-  st.count = count; clearTimeout(st.timer);
+  const ids = Array.isArray(addedIds) ? addedIds.filter((x) => typeof x === 'string' && x) : [];
+  // 新批次到来：替换 addedIds/计数（提示仍只保留一条，不叠加）
+  st.count = ids.length > 0 ? ids.length : count;
+  st.addedIds = ids;
+  st.locating = false;
+  clearTimeout(st.timer);
   st.timer = setTimeout(() => { st.timer = 0; hideLibraryUpdatedToast(); }, 8000);
   renderLibraryUpdatedToast();
 }
 function hideLibraryUpdatedToast() {
   const st = state.updatedToast;
-  clearTimeout(st.timer); st.timer = 0; st.count = 0; st.locating = false;
+  clearTimeout(st.timer); st.timer = 0; st.count = 0; st.locating = false; st.addedIds = [];
   renderLibraryUpdatedToast();
 }
+/**
+ * R59.3「查看最新」：只从 notice 记录的真实 addedIds 中选目标（按服务端 relPath 顺序的第一个仍在库的新增项；
+ * 若已不可用/被删，依次尝试下一个 addedId；全部不存在 → 提示未找到且不误高亮旧项）。
+ * 若当前无冲突筛选且目标已在当前页，直接滚动/聚焦/高亮（不重载）；否则清 q/type/root，按全量分页定位目标所在页，
+ * loadWallpapers 到该页后在 DOM 找 data-id 对应真实卡再高亮；不自动播放/不弹灯箱。
+ */
 async function viewLibraryUpdatedLatest() {
   const st = state.updatedToast;
   if (st.locating || st.count <= 0) return;
   st.locating = true;
+  renderLibraryUpdatedToast();
   const profile = state.profile;
+  const candidates = Array.isArray(st.addedIds) ? st.addedIds.slice() : [];
   try {
     showView('wallpapers');
-    state.query.q = ''; state.query.type = ''; state.query.root = ''; state.query.page = 1;
+    const hadFilters = Boolean(state.query.q || state.query.type || state.query.root);
+    // 目标已在当前页且无筛选冲突：直接高亮当前 DOM 中该 id（不重载/不切换页）
+    if (!hadFilters && candidates.length > 0) {
+      const inPage = candidates.find((id) => (state.wallpapers.items || []).some((w) => w && !w.pending && w.id === id));
+      if (inPage) {
+        const card = document.querySelector(`#grid .card[data-id="${CSS.escape(inPage)}"]`);
+        if (card && !card.classList.contains('pending-card')) {
+          highlightSavedWork(inPage);
+          hideLibraryUpdatedToast();
+          return;
+        }
+      }
+    }
+    // 清冲突筛选（清空搜索/类型/root 与对应控件），保留当前每页数量
+    state.query.q = ''; state.query.type = ''; state.query.root = '';
     if ($('search')) $('search').value = '';
     if ($('type-filter')) $('type-filter').value = '';
     if ($('root-filter')) $('root-filter').value = '';
+    const size = Number(state.query.size) || 60;
+    if (candidates.length === 0) {
+      hideLibraryUpdatedToast();
+      toast('本次新增的壁纸已不存在，可能已被删除', 'error');
+      return;
+    }
+    let chosen = null; let chosenPage = null;
+    for (const id of candidates) {
+      if (profile !== state.profile) return;
+      const pg = await findWallpaperPageById(id, size);
+      if (pg !== null) { chosen = id; chosenPage = pg; break; }
+    }
+    if (chosen === null) {
+      // 全部新增 id 已不在库中（新增后立即删除）：正常刷新/清筛选，但绝不拿旧项冒充新增高亮
+      state.query.page = 1;
+      await loadWallpapers().catch(() => {});
+      hideLibraryUpdatedToast();
+      toast('本次新增的壁纸已不存在，可能已被删除', 'error');
+      return;
+    }
+    state.query.page = chosenPage;
     await loadWallpapers();
-    const total = Number(state.wallpapers.total) || 0;
-    const size = Number(state.wallpapers.size) || Number(state.query.size) || 60;
-    const lastPage = Math.max(1, Math.ceil(total / size));
-    if (lastPage !== state.query.page || state.wallpapers.items.length === 0) { state.query.page = lastPage; await loadWallpapers(); }
     if (profile !== state.profile) return;
-    const items = (state.wallpapers.items || []).filter((w) => !w.pending);
-    const latest = items[items.length - 1];
-    if (latest) highlightSavedWork(latest.id);
-    hideLibraryUpdatedToast();
+    let card = document.querySelector(`#grid .card[data-id="${CSS.escape(chosen)}"]:not(.pending-card)`);
+    if (!card) {
+      // pending 占用/并发删除导致位置偏移：重新全量扫描一次目标实际页
+      const pg2 = await findWallpaperPageById(chosen, size);
+      if (pg2 !== null && pg2 !== state.query.page) { state.query.page = pg2; await loadWallpapers(); }
+      card = document.querySelector(`#grid .card[data-id="${CSS.escape(chosen)}"]:not(.pending-card)`);
+    }
+    if (card) {
+      highlightSavedWork(chosen);
+      hideLibraryUpdatedToast();
+    } else {
+      hideLibraryUpdatedToast();
+      toast('本次新增的壁纸已不存在，可能已被删除', 'error');
+    }
   } catch (err) {
-    st.locating = false;
+    st.locating = false; st.addedIds = [];
+    renderLibraryUpdatedToast();
     toast(`查看最新壁纸失败：${err?.message || '请稍后重试'}`, 'error');
   }
 }
