@@ -619,5 +619,15 @@ function shutdown(signal) {
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('unhandledRejection', (reason) => {
-  console.error('[nas-server] 未处理的 Promise 拒绝：', reason);
+  // R60：记录完整堆栈/错误码便于定位；根因应在产生未观察 promise 的位置修复（不能靠 handler 吞掉）
+  const detail = reason && typeof reason === 'object' ? `${reason.code ? `[${reason.code}] ` : ''}${reason.stack || reason.message || reason}` : String(reason);
+  console.error('[nas-server] 未处理的 Promise 拒绝：', detail);
+});
+process.on('uncaughtException', (err) => {
+  const detail = err && typeof err === 'object' ? `${err.code ? `[${err.code}] ` : ''}${err.stack || err.message || err}` : String(err);
+  console.error('[nas-server] 未捕获异常：', detail);
+  // 仅已知瞬时 socket 级错误（上游/客户端断开）记录后继续服务；其它未知错误保留 Node 默认退出语义，避免掩盖真实缺陷
+  const transient = ['ECONNRESET', 'ECONNABORTED', 'EPIPE', 'ERR_STREAM_DESTROYED', 'ERR_STREAM_WRITE_AFTER_END'].includes(err?.code)
+    || /socket hang up/i.test(String(err?.message || ''));
+  if (!transient) process.exit(1);
 });
