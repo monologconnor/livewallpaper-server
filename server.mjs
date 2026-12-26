@@ -370,6 +370,19 @@ async function serveSubscriptionThumb(req, res, pathname, profileId, searchParam
   res.end(thumb.buffer);
 }
 
+/** R61.2：Pixiv 收藏缩略图代理 GET /api/sources/pixiv/bookmarks/illusts/:id/thumb（二进制；鉴权/Profile 规则同 /thumbs） */
+async function servePixivBookmarkThumb(req, res, pathname, profileId, searchParams) {
+  if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'method_not_allowed', '只支持 GET/HEAD');
+  const m = /^\/api\/sources\/pixiv\/bookmarks\/illusts\/([^/]+)\/thumb\/?$/.exec(pathname);
+  if (!m) throw notFound('not_found', '收藏缩略图路径格式应为 /api/sources/pixiv/bookmarks/illusts/<id>/thumb');
+  const flag = (value) => ['1', 'true', 'yes'].includes(String(value || '').trim().toLowerCase());
+  const includeR18 = flag(searchParams.get('includeR18')) || flag(req.headers['x-include-r18']);
+  const thumb = await api.getPixivBookmarkThumb(profileId, decodeSegment(m[1]), { includeR18 });
+  res.writeHead(200, { 'Content-Type': thumb.contentType, 'Content-Length': thumb.buffer.length, 'Cache-Control': 'private, max-age=3600' });
+  if (req.method === 'HEAD') { res.end(); return; }
+  res.end(thumb.buffer);
+}
+
 /** 处理 `GET /avatars/:subscriptionId`：订阅用户头像的服务端代理/缓存（鉴权/Profile 规则同 /thumbs） */
 async function serveSubscriptionAvatar(req, res, pathname, profileId) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -496,6 +509,16 @@ const server = http.createServer(async (req, res) => {
     const isThumbs = pathname === '/thumbs' || pathname.startsWith('/thumbs/');
     const isAvatars = pathname === '/avatars' || pathname.startsWith('/avatars/');
     const isPreviews = pathname === '/previews' || pathname.startsWith('/previews/');
+    const isBookmarkThumb = /^\/api\/sources\/pixiv\/bookmarks\/illusts\/[^/]+\/thumb\/?$/.test(pathname);
+
+    // R61.2：收藏缩略图是二进制，需在 JSON API 分发前拦截（token 可走 query，同 /thumbs）
+    if (isBookmarkThumb) {
+      checkAuth(req, url, { allowQueryToken: true });
+      profileId = resolveProfileRequest({ header: headerProfile(req), query: url.searchParams.get('profile') });
+      await servePixivBookmarkThumb(req, res, pathname, profileId, url.searchParams);
+      status = res.statusCode;
+      return;
+    }
 
     if (isApi) {
       checkAuth(req, url, { allowQueryToken: false });
