@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="referrer" content="no-referrer">
+  <title>Pixiv 登录 · LiveWallpaper NAS</title>
+  <link rel="stylesheet" href="/pixiv-login.css">
+  <script src="/pixiv-login.js" defer></script>
+</head>
+<body class="login-page">
+  <header class="login-header">
+    <div class="login-brand">
+      <span class="login-mark" aria-hidden="true">LW</span>
+      <div class="login-brand-text">
+        <strong data-i18n="appName">LiveWallpaper NAS</strong>
+        <span data-i18n="subtitle">Pixiv 账号登录</span>
+      </div>
+    </div>
+    <nav class="lang-nav" aria-label="语言 / Language">
+      <a id="lang-zh" href="?profile=default&amp;lang=zh" hreflang="zh-CN">中文</a>
+      <span aria-hidden="true">·</span>
+      <a id="lang-en" href="?profile=default&amp;lang=en" hreflang="en">English</a>
+    </nav>
+  </header>
+
+  <main class="login-main" id="main-content">
+    <section class="login-hero" aria-labelledby="page-title">
+      <p class="eyebrow">PIXIV</p>
+      <h1 id="page-title" data-i18n="title">登录 Pixiv</h1>
+      <p class="lead" data-i18n="intro">在 Pixiv 官方页面完成登录，然后把回调地址或授权码粘贴到下面。授权只在本机 NAS 服务端完成，浏览器不会接触 Pixiv 的 token。</p>
+      <p class="profile-line"><span data-i18n="profileLabel">当前 Profile</span><code id="profile-name" class="profile-code">default</code></p>
+    </section>
+
+    <div id="notice" class="alert alert-error" role="alert" hidden></div>
+    <div id="notice-success" class="alert alert-success" role="status" aria-live="polite" hidden></div>
+    <div class="actions" id="status-retry-wrap" hidden><button id="status-retry-btn" class="btn" type="button" data-i18n="retryStatus">重新检查登录状态</button></div>
+
+    <section id="status-loading" class="card status-card" aria-live="polite" aria-busy="true">
+      <p class="muted" data-i18n="checking">正在检查登录状态…</p>
+      <span class="spinner" aria-hidden="true"></span>
+    </section>
+
+    <section id="token-gate" class="card gate-card" aria-labelledby="token-title" hidden>
+      <h2 id="token-title" data-i18n="tokenTitle">需要 NAS 访问令牌</h2>
+      <p class="muted" data-i18n="tokenDesc">此 NAS 开启了访问令牌保护。请输入 WebUI 使用的访问令牌（仅保存在当前页面内存中，不会写入地址栏或浏览器存储）。</p>
+      <div class="field">
+        <label for="access-token-input" id="token-label" data-i18n="tokenLabel">NAS 访问令牌</label>
+        <input id="access-token-input" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="512" aria-describedby="token-error">
+      </div>
+      <p id="token-error" class="field-error" role="alert" hidden></p>
+      <button id="token-retry-btn" class="btn btn-primary" type="button" data-i18n="retry">重试</button>
+    </section>
+
+    <section id="account-view" class="card account-card" aria-labelledby="account-title" hidden>
+      <h2 id="account-title" data-i18n="loggedInTitle">已登录 Pixiv</h2>
+      <div class="account-row">
+        <div id="account-avatar" class="avatar" aria-hidden="true"></div>
+        <div class="account-info">
+          <strong id="account-name" class="account-name"></strong>
+          <span id="account-id" class="account-id mono"></span>
+          <span id="account-method" class="account-method"></span>
+          <span id="account-expiry" class="account-expiry mono" hidden></span>
+        </div>
+      </div>
+      <p class="muted" id="account-note" data-i18n="loggedInNote">登录凭据只保存在本 NAS 服务端。可以关闭此页面；桌面客户端会自动识别登录状态。退出登录只清除本 Profile 的 OAuth 凭据，不删除壁纸。</p>
+      <div class="actions">
+        <button id="logout-btn" class="btn btn-danger-soft" type="button" aria-describedby="account-note"><span id="logout-btn-text" data-i18n="logout">退出登录</span></button>
+      </div>
+    </section>
+
+    <section id="login-view" class="login-view" aria-label="Pixiv 登录步骤" hidden>
+      <div id="cookie-note" class="alert alert-info" hidden></div>
+
+      <ol class="steps">
+        <li class="card step-card">
+          <div class="step-head"><span class="step-num" aria-hidden="true">1</span><h2 data-i18n="step1Title">打开 Pixiv 登录页</h2></div>
+          <p data-i18n="step1Desc">点击下面的按钮，在新标签页打开 Pixiv 官方登录页并完成登录。此页面会保留本次登录的 state（仅内存，不写入浏览器存储）。</p>
+          <p class="callout" data-i18n="step1Hint">如果浏览器提示无法打开外部应用，或者跳转到带 code= 的回跳地址（可能是无法访问的地址），请复制完整地址栏 URL，或其中的授权码，回到本页面粘贴。</p>
+          <button id="open-pixiv-btn" class="btn btn-primary btn-wide" type="button"><span id="open-pixiv-btn-text" data-i18n="openProvider">打开 Pixiv 登录页</span></button>
+          <p id="action-status" class="sr-only" role="status" aria-live="polite"></p>
+          <div id="pending-login" class="pending-login" hidden>
+            <p class="muted" data-i18n="popupBlockedHint">没有自动打开新标签页？点击下面的链接手动打开：</p>
+            <a id="pending-login-link" class="btn pending-link" href="#" target="_blank" rel="noopener noreferrer"></a>
+            <button id="copy-link-btn" class="btn btn-ghost" type="button" data-i18n="copyLink">复制链接</button>
+          </div>
+        </li>
+
+        <li class="card step-card">
+          <div class="step-head"><span class="step-num" aria-hidden="true">2</span><h2 data-i18n="step2Title">粘贴回调地址或授权码</h2></div>
+          <p id="step2-desc" data-i18n="step2Desc">把 Pixiv 回跳后的完整地址粘贴到下面（也可以只粘贴 code 参数的值），然后点击“完成登录”。授权码只会发送给你当前连接的这个 NAS。</p>
+          <div class="field">
+            <label for="callback-input" id="callback-label" data-i18n="callbackLabel">回调地址或授权码</label>
+            <textarea id="callback-input" rows="4" maxlength="4096" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="callback-help callback-error" placeholder="https://app-api.pixiv.net/web/v1/users/auth/pixiv/callback?code=…&amp;state=…"></textarea>
+            <p id="callback-help" class="field-hint" data-i18n="callbackHelp">支持完整回调 URL 或裸授权码。不要粘贴到聊天/第三方网站，也不要保存在公共设备上。</p>
+          </div>
+          <p id="callback-error" class="field-error" role="alert" hidden></p>
+          <div class="actions">
+            <button id="complete-login-btn" class="btn btn-primary btn-wide" type="button" disabled><span id="complete-login-btn-text" data-i18n="completeLogin">完成登录</span></button>
+            <button id="restart-login-btn" class="btn btn-ghost" type="button" data-i18n="restartLogin" hidden>重新发起登录</button>
+          </div>
+        </li>
+      </ol>
+
+      <aside class="card tip-card" aria-labelledby="security-title">
+        <h2 id="security-title" data-i18n="securityTitle">安全提示</h2>
+        <p data-i18n="securityDesc">授权码只会提交到当前连接的本机/NAS 服务端，由服务端换取并保存 Pixiv token；本页面不会显示、记录或持久化 token、refresh token 或 Cookie，也不会把授权码/state 写入地址栏或浏览器存储。</p>
+        <p data-i18n="securityDesc2">如果这个页面不是通过你信任的 NAS 地址打开的，请不要粘贴任何授权码。登录完成后请在 Pixiv 账号安全设置中检查已授权应用。</p>
+      </aside>
+    </section>
+
+    <p class="footer-note" data-i18n="footerNote">登录凭据仅保存在当前 Profile 的服务端目录。退出登录只清除 Pixiv OAuth 凭据，不会删除壁纸或收藏记录。</p>
+  </main>
+</body>
+</html>

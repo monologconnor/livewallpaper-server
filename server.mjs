@@ -71,6 +71,11 @@ const STATIC_WHITELIST = new Map([
   ['/app.js', 'app.js'],
   ['/subscriptions.js', 'subscriptions.js'],
   ['/style.css', 'style.css'],
+  // R61.4：服务端托管 Pixiv 登录页 + WebUI 登录入口脚本（系统浏览器 OAuth）
+  ['/pixiv-login.html', 'pixiv-login.html'],
+  ['/pixiv-login.js', 'pixiv-login.js'],
+  ['/pixiv-login.css', 'pixiv-login.css'],
+  ['/pixiv-entry.js', 'pixiv-entry.js'],
 ]);
 
 function mimeFor(filePath) {

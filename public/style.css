@@ -2725,3 +2725,8 @@ body:has(dialog[open]:not(#dlg-sub-work)) .saved-toast { display: none !importan
 @media (prefers-reduced-motion: reduce) {
   .pending-icon .pending-ring { animation: none; }
 }
+
+/* R61.4：顶栏 Pixiv 账号登录入口（系统浏览器打开服务端登录页；不影响旧按钮样式/布局） */
+.pixiv-login-link { text-decoration: none; color: inherit; }
+.pixiv-login-link.pixiv-logged-in { border-color: rgba(96, 205, 255, 0.35); background: var(--surface-accent-tint); color: var(--text-primary); }
+.pixiv-login-link[aria-busy="true"] { opacity: 0.7; cursor: progress; }
