@@ -104,6 +104,22 @@
         </li>
       </ol>
 
+      <details id="blank-help" class="card help-card" open>
+        <summary class="help-summary"><span id="blank-help-summary" data-i18n="helpSummary">遇到白屏 / 停在 post-redirect？点这里查看复制回调地址的步骤</span></summary>
+        <div class="help-body">
+          <p data-i18n="helpIntro">当前 Pixiv 登录流程中，登录完成后出现空白页、停在 accounts.pixiv.net/post-redirect?...、或提示打开 pixiv:// 属于正常现象，并不代表登录失败。post-redirect 地址本身通常不含 code（只有 return_to / code_challenge 等参数），不能用于换取登录；请不要把它直接粘贴到下面。</p>
+          <p data-i18n="helpDirect">情况 A：如果地址栏已经是 https://app-api.pixiv.net/web/v1/users/auth/pixiv/callback?...&code=... 或 pixiv://account/login?...&code=...，请整段复制并粘贴到下面。</p>
+          <p data-i18n="helpF12Intro">情况 B：如果停在白屏 / post-redirect / 只有 pixiv:// 打开提示，或地址栏里没有 code=，请在新打开的 Pixiv 登录标签页里按 F12 获取回调地址：</p>
+          <ol class="help-steps">
+            <li data-i18n="helpF12a">在新打开的 Pixiv 登录标签页按 F12（Chrome / Edge 开发者工具；不是在本 NAS 登录页按）。选择「网络 / Network」，勾选「保留日志 / Preserve log」。</li>
+            <li data-i18n="helpF12b">保持该标签页开发者工具打开；回到本页面点击「重新发起登录」或「打开 Pixiv 登录页」，再在新的 Pixiv 标签页完整登录一次。筛选框留空或输入 callback（筛选类型要选「全部 / All」，不要只选 Fetch/XHR）。</li>
+            <li data-i18n="helpF12c">在新标签页的请求列表中找到名称以 callback 开头的请求（类型 document，可能标红/失败）→ 右键 → 复制 → 复制链接地址。把该完整 URL（应含 code=...，最好也含 state=...）粘贴到本页，点「完成登录」。</li>
+          </ol>
+          <p data-i18n="helpReminder">提醒：DevTools 必须开在「新打开的 Pixiv 登录标签页」并保持 Preserve log；在 NAS 登录页按 F12 看不到 callback 请求。若提示 pixiv:// 打开应用但无法打开，不用等待，直接按上述方法复制回调 URL。登录 state 有效期 10 分钟且一次性；过期或已使用后需重新发起登录。</p>
+          <p data-i18n="helpMobile">手机/平板可能没有 F12：可以在电脑浏览器打开同一个 NAS 登录页，对同一个 Profile 完成一次登录；token 只保存在 NAS 服务端的该 Profile，之后同一 Profile 的手机和桌面会共用登录状态。</p>
+        </div>
+      </details>
+
       <aside class="card tip-card" aria-labelledby="security-title">
         <h2 id="security-title" data-i18n="securityTitle">安全提示</h2>
         <p data-i18n="securityDesc">授权码只会提交到当前连接的本机/NAS 服务端，由服务端换取并保存 Pixiv token；本页面不会显示、记录或持久化 token、refresh token 或 Cookie，也不会把授权码/state 写入地址栏或浏览器存储。</p>
