@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "startedAt": "2026-12-28T18:28:43.414Z",
-  "baseHost": "172.16.1.129:8686",
+  "baseHost": "<nas-webui>:8686",
   "postId": "178800705",
   "events": [
     {
