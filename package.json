@@ -1,0 +1,14 @@
+{
+  "name": "livewallpaper-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "LiveWallpaper NAS server (zero npm runtime dependencies)",
+  "license": "GPL-3.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test",
+    "lint": "node scripts/check-syntax.mjs"
+  }
+}
