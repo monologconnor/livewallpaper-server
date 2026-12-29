@@ -1,6 +1,6 @@
 // Minimal classic ZIP builder for tests (store=0 / deflate=8, no ZIP64).
 import zlib from 'node:zlib';
-import { crc32 } from '../../lib/zip-archive.mjs';
+import { crc32 } from '../lib/zip-archive.mjs';
 
 /**
  * @param {{name:string,data:Buffer|string,method?:number,flags?:number,crc?:number}[]} entries

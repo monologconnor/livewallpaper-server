@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { ArchiveError, compareArchiveNames, extractZipImages, extractZipImagesToDir } from '../lib/zip-archive.mjs';
-import { buildTestZip, PNG_HEAD, JPG_HEAD } from './helpers/zip.mjs';
+import { buildTestZip, PNG_HEAD, JPG_HEAD } from '../test-support/zip.mjs';
 
 const imgPng = (tag) => Buffer.concat([PNG_HEAD, Buffer.from(`png-${tag}`, 'utf8')]);
 const imgJpg = (tag) => Buffer.concat([JPG_HEAD, Buffer.from(`jpg-${tag}`, 'utf8')]);
