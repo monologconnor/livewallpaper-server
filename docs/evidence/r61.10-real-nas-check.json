@@ -1,0 +1,55 @@
+{
+  "ok": true,
+  "topbar": {
+    "topbarHeight": 96,
+    "topbarPosition": "static",
+    "innerWidth": 390,
+    "scrollWidth": 390,
+    "docHeight": 5926
+  },
+  "list": {
+    "panelClass": "view view-subscriptions sub-panel-list",
+    "countLabel": "937 个订阅",
+    "rows": 937,
+    "ulClientHeight": 338,
+    "ulScrollHeight": 79403,
+    "docHeight": 859,
+    "scrollWidth": 390,
+    "innerWidth": 390,
+    "optionsCount": 3,
+    "optionLabels": [
+      "全部站点",
+      "Kemono · Patreon",
+      "Pixiv"
+    ],
+    "optionValues": [
+      "",
+      "kemono|patreon",
+      "pixiv|"
+    ]
+  },
+  "filteredFirstSite": {
+    "site": "kemono|patreon",
+    "countLabel": "4/937 个订阅",
+    "rows": 4,
+    "activeSelected": true,
+    "docHeight": 852,
+    "scrollWidth": 390,
+    "innerWidth": 390
+  },
+  "worksPanel": {
+    "panelClass": "view view-subscriptions sub-panel-works",
+    "backVisible": true,
+    "sideDisplay": "none",
+    "mainDisplay": "block",
+    "docHeight": 844,
+    "scrollWidth": 390,
+    "innerWidth": 390
+  },
+  "backToList": {
+    "panelClass": "view view-subscriptions sub-panel-list",
+    "scrollWidth": 390,
+    "innerWidth": 390
+  },
+  "jsErrors": 0
+}

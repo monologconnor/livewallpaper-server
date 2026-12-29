@@ -1,0 +1,197 @@
+{
+  "schema": 1,
+  "startedAt": "2026-12-28T18:28:43.414Z",
+  "baseHost": "172.16.1.129:8686",
+  "postId": "178800705",
+  "events": [
+    {
+      "t": "2026-12-28T18:28:48.452Z",
+      "phase": "job_created",
+      "httpStatus": 202
+    },
+    {
+      "t": "2026-12-28T18:28:48.457Z",
+      "elapsedSec": 0,
+      "status": "running",
+      "phase": "pages",
+      "doneBytes": 0,
+      "totalBytes": 0,
+      "done": 0,
+      "total": 3,
+      "receivedBytes": 0
+    },
+    {
+      "t": "2026-12-28T18:28:58.481Z",
+      "elapsedSec": 10,
+      "status": "running",
+      "phase": "archive_download",
+      "doneBytes": 2375400,
+      "totalBytes": 1594002048,
+      "done": 0,
+      "total": 3,
+      "receivedBytes": 10608247
+    },
+    {
+      "t": "2026-12-28T18:29:28.549Z",
+      "elapsedSec": 40,
+      "status": "running",
+      "phase": "archive_download",
+      "doneBytes": 217186304,
+      "totalBytes": 1594002048,
+      "done": 0,
+      "total": 3,
+      "receivedBytes": 225419151
+    },
+    {
+      "t": "2026-12-28T18:29:58.622Z",
+      "elapsedSec": 70,
+      "status": "running",
+      "phase": "archive_download",
+      "doneBytes": 507232256,
+      "totalBytes": 1594002048,
+      "done": 0,
+      "total": 3,
+      "receivedBytes": 515465103
+    },
+    {
+      "t": "2026-12-28T18:30:28.685Z",
+      "elapsedSec": 100,
+      "status": "running",
+      "phase": "archive_download",
+      "doneBytes": 805093376,
+      "totalBytes": 1594002048,
+      "done": 0,
+      "total": 3,
+      "receivedBytes": 813326223
+    },
+    {
+      "t": "2026-12-28T18:30:58.750Z",
+      "elapsedSec": 130,
+      "status": "running",
+      "phase": "archive_download",
+      "doneBytes": 1093156864,
+      "totalBytes": 1594002048,
+      "done": 0,
+      "total": 3,
+      "receivedBytes": 1101389711
+    },
+    {
+      "t": "2026-12-28T18:31:28.792Z",
+      "elapsedSec": 160,
+      "status": "running",
+      "phase": "archive_download",
+      "doneBytes": 1332510720,
+      "totalBytes": 1594002048,
+      "done": 0,
+      "total": 3,
+      "receivedBytes": 1340743567
+    },
+    {
+      "t": "2026-12-28T18:31:58.859Z",
+      "elapsedSec": 190,
+      "status": "running",
+      "phase": "archive_download",
+      "doneBytes": 1563017216,
+      "totalBytes": 1594002048,
+      "done": 0,
+      "total": 3,
+      "receivedBytes": 1571250063
+    },
+    {
+      "t": "2026-12-28T18:32:03.871Z",
+      "elapsedSec": 195,
+      "status": "running",
+      "phase": "archive_extract",
+      "doneBytes": 1594002048,
+      "totalBytes": 1594002048,
+      "done": 10,
+      "total": 730,
+      "receivedBytes": 1602234895
+    },
+    {
+      "t": "2026-12-28T18:32:33.934Z",
+      "elapsedSec": 226,
+      "status": "running",
+      "phase": "archive_extract",
+      "doneBytes": 1594002048,
+      "totalBytes": 1594002048,
+      "done": 671,
+      "total": 730,
+      "receivedBytes": 1602234895
+    },
+    {
+      "t": "2026-12-28T18:32:38.953Z",
+      "elapsedSec": 231,
+      "status": "running",
+      "phase": "finalizing",
+      "doneBytes": 1594002048,
+      "totalBytes": 1594002048,
+      "done": 709,
+      "total": 733,
+      "receivedBytes": 1548099903
+    },
+    {
+      "t": "2026-12-28T18:32:43.982Z",
+      "phase": "done",
+      "elapsedSec": 236,
+      "pageCount": 733,
+      "sizeBytes": 1602207744,
+      "archiveCount": 1,
+      "archiveImageCount": 730
+    }
+  ],
+  "subscriptionFound": true,
+  "before": {
+    "sourceId": "178800705",
+    "saved": false,
+    "inLibrary": false,
+    "saveState": "not_saved",
+    "pageCount": 3,
+    "hasArchives": true,
+    "archiveCount": 1,
+    "needsArchiveRepair": false,
+    "supported": true,
+    "archiveIncluded": false,
+    "archivesIncludedCount": 0
+  },
+  "likeStatus": 202,
+  "jobCreated": true,
+  "finalStatus": "done",
+  "elapsedSec": 236,
+  "result": {
+    "saved": true,
+    "alreadySaved": false,
+    "repaired": false,
+    "pageCount": 733,
+    "sizeBytes": 1602207744,
+    "archiveIncluded": true,
+    "archiveCount": 1,
+    "archivesIncluded": [
+      {
+        "imageCount": 730
+      }
+    ],
+    "skippedDirectCount": 0
+  },
+  "after": {
+    "sourceId": "178800705",
+    "saved": true,
+    "inLibrary": true,
+    "saveState": "saved",
+    "pageCount": 733,
+    "hasArchives": true,
+    "archiveCount": 1,
+    "needsArchiveRepair": false,
+    "supported": true,
+    "archiveIncluded": true,
+    "archivesIncludedCount": 1
+  },
+  "ok": true,
+  "exportWork": {
+    "pageCount": 733,
+    "archiveIncluded": true,
+    "archiveCount": 1,
+    "coverIsFirst": true
+  },
+  "finishedAt": "2026-12-28T18:32:44.005Z"
+}

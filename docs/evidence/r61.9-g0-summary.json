@@ -1,0 +1,97 @@
+{
+  "schema": 1,
+  "generatedAt": "2026-12-28T17:56:50.384Z",
+  "proxy": "http://172.16.1.129:10809",
+  "notes": [],
+  "post": {
+    "fetchMs": 1033,
+    "pageCount": 3,
+    "archiveCount": 1,
+    "supported": true
+  },
+  "archive": {
+    "deferred": true,
+    "hasExpiry": true,
+    "kind": "attachment"
+  },
+  "range": {
+    "status": 206,
+    "contentLength": 1,
+    "contentRangeTotal": 1594002048,
+    "acceptRanges": null,
+    "contentEncoding": null,
+    "hasEtag": false,
+    "hasLastModified": false,
+    "contentType": "application/zip",
+    "bytesReturned": 1
+  },
+  "suffix": {
+    "status": null,
+    "contentLength": 131072,
+    "contentRangeTotal": 1594002048,
+    "acceptRanges": null,
+    "contentEncoding": null,
+    "hasEtag": false,
+    "hasLastModified": false,
+    "contentType": "application/zip",
+    "requested": 131072,
+    "received": 131072
+  },
+  "eocd": {
+    "eocdAbs": 1594002026,
+    "diskNo": 0,
+    "cdDisk": 0,
+    "entriesDisk": 731,
+    "totalEntries": 731,
+    "cdSize": 64552,
+    "cdOffset": 1593937474,
+    "zip64Sentinel": false
+  },
+  "cd": {
+    "status": null,
+    "contentLength": 64552,
+    "contentRangeTotal": 1594002048,
+    "acceptRanges": null,
+    "contentEncoding": null,
+    "hasEtag": false,
+    "hasLastModified": false,
+    "contentType": "application/zip",
+    "requested": 64552,
+    "received": 64552
+  },
+  "directory": {
+    "parsedEntries": 731,
+    "imageCandidateCount": 730,
+    "nonImageOrIgnoredCount": 0,
+    "dirCount": 1,
+    "totalUncompressedAll": 1593974897,
+    "totalUncompressedImages": 1593974897,
+    "totalCompressedImages": 1593867090,
+    "encrypted": 0,
+    "unsupportedMethods": 0,
+    "zip64Sentinels": 0,
+    "badPaths": 0,
+    "methods": {
+      "0": 1,
+      "8": 730
+    },
+    "cdBytes": 64552,
+    "ratioUncompressedImagesToArchive": 1
+  },
+  "throughputSample": {
+    "requested": 33554432,
+    "received": 33554432,
+    "elapsedMs": 16975,
+    "status": 206,
+    "completeSample": true,
+    "bytesPerSec": 1976697,
+    "kibPerSec": 1930,
+    "etaSecondsFullArchive": 806,
+    "etaHoursFullArchive": 0.22,
+    "abortReason": null
+  },
+  "disk": {
+    "localFreeBytes": 63335849984
+  },
+  "ok": true
+}
