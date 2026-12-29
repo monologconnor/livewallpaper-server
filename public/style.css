@@ -2730,3 +2730,179 @@ body:has(dialog[open]:not(#dlg-sub-work)) .saved-toast { display: none !importan
 .pixiv-login-link { text-decoration: none; color: inherit; }
 .pixiv-login-link.pixiv-logged-in { border-color: rgba(96, 205, 255, 0.35); background: var(--surface-accent-tint); color: var(--text-primary); }
 .pixiv-login-link[aria-busy="true"] { opacity: 0.7; cursor: progress; }
+
+/* ---------------------------------------------------------------- R61.10 WebUI 手机端减负 + 订阅站点筛选/分面板 */
+.sub-filter-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+}
+
+.sub-filter-label {
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.sub-filter-row select {
+  flex: 1;
+  min-width: 0;
+  height: var(--control-height);
+  background: var(--surface-input);
+  border: 1px solid var(--border-input);
+  border-radius: var(--radius-sm);
+  padding: 0 10px;
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.sub-back-to-list {
+  display: none;
+}
+
+.sub-ul {
+  overscroll-behavior: contain;
+}
+
+@media (max-width: 640px) {
+  /* 顶栏：非吸顶；品牌一行 + 操作区单行横向滚动（页面本身不横向滚动），触控目标 ≥36px */
+  .topbar {
+    position: static;
+    top: auto;
+    z-index: auto;
+    padding: 8px 12px;
+    gap: 6px;
+    align-items: center;
+  }
+
+  .brand {
+    min-width: 0;
+    flex: 1 1 auto;
+    gap: 8px;
+  }
+
+  .brand-mark {
+    width: 30px;
+    height: 30px;
+    font-size: 12px;
+  }
+
+  .brand-text strong {
+    font-size: 14px;
+    line-height: 1.25;
+  }
+
+  .brand-text small {
+    font-size: 11px;
+    line-height: 1.25;
+  }
+
+  .toolbar {
+    position: relative; /* 让 .sr-only 绝对定位子元素也被操作区横向滚动裁剪，避免撑宽页面 scrollWidth */
+    flex: 1 1 100%;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    gap: 6px;
+    padding: 2px 0 4px;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+    scrollbar-width: thin;
+  }
+
+  .toolbar > * {
+    flex: 0 0 auto;
+  }
+
+  .toolbar .btn,
+  .toolbar a.btn {
+    min-height: 36px;
+    padding: 0 10px;
+    white-space: nowrap;
+  }
+
+  .toolbar .field {
+    flex: 0 0 auto;
+  }
+
+  .toolbar .field input,
+  .toolbar .field select {
+    height: 36px;
+    min-height: 36px;
+    font-size: 13px;
+  }
+
+  .toolbar .field input {
+    width: 150px;
+  }
+
+  .toolbar .profile-field select {
+    max-width: 112px;
+  }
+
+  main {
+    padding: 12px 12px 0;
+  }
+
+  /* 订阅：≤640px 单面板（列表/作品），列表限高滚动，作品面板顶部提供「切换订阅」 */
+  .view-subscriptions {
+    display: block;
+  }
+
+  .view-subscriptions .sub-side {
+    position: static;
+    top: auto;
+    max-height: none;
+    overflow: visible;
+    padding: 12px;
+  }
+
+  .view-subscriptions .sub-ul {
+    max-height: 40vh;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+
+  .view-subscriptions .sub-desc {
+    margin-bottom: 8px;
+  }
+
+  .view-subscriptions .sub-add {
+    gap: 6px;
+    padding-bottom: 10px;
+    margin-bottom: 6px;
+  }
+
+  .view-subscriptions.sub-panel-list .sub-main {
+    display: none;
+  }
+
+  .view-subscriptions.sub-panel-works .sub-side {
+    display: none;
+  }
+
+  .sub-back-to-list {
+    display: inline-flex;
+    align-self: flex-start;
+    margin-bottom: 2px;
+    gap: 4px;
+    min-height: 36px;
+  }
+
+  .sub-filter-row select {
+    min-height: 36px;
+  }
+
+  .sub-row-main {
+    min-height: 44px;
+  }
+
+  .sub-row-ops .btn,
+  .sub-switch {
+    min-height: 36px;
+  }
+}

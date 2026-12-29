@@ -8,6 +8,10 @@
 const subState = {
   items: [],
   activeId: null,
+  /** R61.10：站点筛选值 `${source}|${service}`（''=全部）；刷新/启停保持，切换 Profile 重置 */
+  siteFilter: '',
+  /** R61.10：≤640px 手机订阅单面板 'list' | 'works'（桌面 CSS 忽略） */
+  mobilePanel: 'list',
   sourceStatus: null,
   works: {
     items: [],
@@ -166,10 +170,52 @@ function subStatusText(sub) {
   return '尚未同步';
 }
 
+function subSiteKey(sub) {
+  const source = String(sub?.source || 'pixiv').toLowerCase();
+  const service = source === 'kemono' ? String(sub.service || 'patreon').toLowerCase() : '';
+  return `${source}|${service}`;
+}
+
+function subVisibleItems() {
+  if (!subState.siteFilter) return subState.items;
+  return subState.items.filter((sub) => subSiteKey(sub) === subState.siteFilter);
+}
+
+function subSiteFilterLabel() {
+  const sample = subState.items.find((sub) => subSiteKey(sub) === subState.siteFilter);
+  return sample ? subSourceBadgeText(sample.source, sample.serviceName, sample.service) : subState.siteFilter;
+}
+
+/** R61.10：站点下拉选项完全由当前订阅动态生成（全部站点 + 实际出现的 source/service），不写死站点列表 */
+function syncSubSiteFilter() {
+  const sel = $('sub-site-filter');
+  const groups = new Map();
+  for (const sub of subState.items) {
+    const key = subSiteKey(sub);
+    if (!groups.has(key)) groups.set(key, subSourceBadgeText(sub.source, sub.serviceName, sub.service));
+  }
+  if (subState.siteFilter && !groups.has(subState.siteFilter)) subState.siteFilter = '';
+  if (!sel) return;
+  sel.textContent = '';
+  sel.appendChild(el('option', { value: '', text: '全部站点' }));
+  for (const [key, label] of groups) sel.appendChild(el('option', { value: key, text: label }));
+  sel.value = subState.siteFilter;
+  sel.disabled = subState.items.length === 0;
+}
+
+/** R61.10：≤640px 手机单面板切换；桌面仅切换无视觉影响的 class */
+function setSubMobilePanel(panel) {
+  subState.mobilePanel = panel === 'works' ? 'works' : 'list';
+  const view = $('view-subscriptions');
+  if (!view) return;
+  view.classList.toggle('sub-panel-list', subState.mobilePanel !== 'works');
+  view.classList.toggle('sub-panel-works', subState.mobilePanel === 'works');
+}
+
 function updateSubCounts() {
   const n = subState.items.length;
   if ($('subscription-count')) $('subscription-count').textContent = String(n);
-  if ($('sub-count-label')) $('sub-count-label').textContent = `${n} 个订阅`;
+  if ($('sub-count-label')) $('sub-count-label').textContent = subState.siteFilter ? `${subVisibleItems().length}/${n} 个订阅` : `${n} 个订阅`;
 }
 
 function renderSubEmptyMain(message) {
@@ -186,7 +232,8 @@ function renderSubList() {
   updateSubCounts();
   const ul = $('sub-ul');
   ul.textContent = '';
-  for (const sub of subState.items) {
+  const visibleItems = subVisibleItems();
+  for (const sub of visibleItems) {
     const active = sub.id === subState.activeId;
     const mainBtn = el('button', { type: 'button', className: 'sub-row-main', 'aria-pressed': active ? 'true' : 'false' }, [
       subAvatar(sub),
@@ -199,7 +246,10 @@ function renderSubList() {
         el('span', { className: `sub-row-status${sub.lastError ? ' error' : ''}`, text: subStatusText(sub) }),
       ]),
     ]);
-    mainBtn.addEventListener('click', () => selectSubscription(sub.id));
+    mainBtn.addEventListener('click', () => {
+      setSubMobilePanel('works');
+      selectSubscription(sub.id).catch(reportError);
+    });
 
     const toggle = el('input', { type: 'checkbox', 'aria-label': `启用订阅 ${subDisplayName(sub)}` });
     toggle.checked = sub.enabled !== false;
@@ -212,6 +262,12 @@ function renderSubList() {
     ul.appendChild(el('li', {}, [el('div', { className: `sub-row${active ? ' active' : ''}`, dataset: { subId: sub.id } }, [mainBtn, el('span', { className: 'sub-row-ops' }, [switchLabel, del])])]));
   }
   $('sub-empty').hidden = subState.items.length > 0;
+  const filterEmpty = $('sub-filter-empty');
+  if (filterEmpty) {
+    const noMatch = subState.items.length > 0 && visibleItems.length === 0;
+    filterEmpty.hidden = !noMatch;
+    if (noMatch) filterEmpty.textContent = `当前站点「${subSiteFilterLabel()}」没有匹配的订阅，请选择其他站点或「全部站点」。`;
+  }
 }
 
 async function selectSubscription(id) {
@@ -235,31 +291,64 @@ async function loadSubscriptions() {
   if (!payload || !Array.isArray(payload.items)) return;
   subState.items = payload.items;
   subState.sourceStatus = payload.sourceStatus || null;
-  if (!subState.items.some((s) => s.id === subState.activeId)) {
+  // R61.10：重建站点选项并保留当前筛选（选项已不存在时回落全部）；当前选中被筛选隐藏时自动选首个可见项
+  syncSubSiteFilter();
+  const visible = subVisibleItems();
+  if (!visible.some((s) => s.id === subState.activeId)) {
     if (subState.preview.open) closeSubWorkModal({ restoreFocus: false });
     clearTimeout(subState.searchTimer);
     subState.searchInput = '';
     subState.searchQuery = '';
     const si = $('sub-search-input'); if (si) si.value = '';
-    subState.activeId = subState.items.length > 0 ? subState.items[0].id : null;
+    subState.activeId = visible.length > 0 ? visible[0].id : null;
     subState.reveal.clear();
     subState.hideR18 = false;
     subState.workJobs.clear();
     subState.likeErrors.clear();
   }
+  if (!subState.activeId) setSubMobilePanel('list');
   renderSubList();
   if (state.view === 'subscriptions') {
     if (!subState.activeId) {
       subState.workLoadToken += 1;
       subState.works = { items: [], total: 0, page: 1, pageSize: 24, hasMore: false, loading: false, error: null, subscription: null, r18Count: 0, stale: false };
-      renderSubEmptyMain(subState.items.length > 0 ? '选择左侧订阅查看作品' : '添加一个订阅后，在这里浏览作品。');
+      renderSubEmptyMain(subState.siteFilter && subState.items.length > 0 ? '当前站点没有匹配的订阅，请选择其他站点或「全部站点」' : (subState.items.length > 0 ? '选择左侧订阅查看作品' : '添加一个订阅后，在这里浏览作品。'));
     } else if (!subState.works.loading) {
       await loadSubWorks({ reset: true });
     }
   }
 }
 
+/** R61.10：切换站点筛选；若当前订阅被隐藏则自动选中首个可见项，无可见项显示空态（不请求不存在的订阅） */
+async function applySubSiteFilter(value) {
+  subState.siteFilter = value || '';
+  const sel = $('sub-site-filter');
+  if (sel) sel.value = subState.siteFilter;
+  const visible = subVisibleItems();
+  if (!visible.some((s) => s.id === subState.activeId)) {
+    if (visible.length > 0) {
+      await selectSubscription(visible[0].id);
+    } else {
+      if (subState.preview.open) closeSubWorkModal({ restoreFocus: false });
+      clearTimeout(subState.searchTimer);
+      subState.searchInput = '';
+      subState.searchQuery = '';
+      const si = $('sub-search-input'); if (si) si.value = '';
+      subState.activeId = null;
+      subState.workLoadToken += 1;
+      subState.works = { items: [], total: 0, page: 1, pageSize: 24, hasMore: false, loading: false, error: null, subscription: null, r18Count: 0, stale: false };
+      renderSubList();
+      if (state.view === 'subscriptions') renderSubEmptyMain('当前站点没有匹配的订阅，请选择其他站点或「全部站点」');
+    }
+  } else {
+    renderSubList();
+    if (state.view === 'subscriptions') renderSubDetail();
+  }
+}
+
 async function openSubscriptionsView() {
+  // R61.10：每次打开订阅页，手机端先显示订阅列表面板（含站点筛选）
+  setSubMobilePanel('list');
   try {
     await loadSubscriptions();
   } catch (err) {
@@ -285,6 +374,7 @@ function resetSubscriptionsUi() {
   subState.workLoadToken += 1;
   subState.items = [];
   subState.activeId = null;
+  subState.siteFilter = '';
   subState.sourceStatus = null;
   subState.works = { items: [], total: 0, page: 1, pageSize: 24, hasMore: false, loading: false, error: null, subscription: null, r18Count: 0, stale: false };
   subState.hideR18 = false;
@@ -303,6 +393,9 @@ function resetSubscriptionsUi() {
   if ($('sub-ul')) $('sub-ul').textContent = '';
   if ($('sub-detail')) { $('sub-detail').hidden = true; $('sub-detail').textContent = ''; }
   if ($('sub-works-empty')) { $('sub-works-empty').hidden = false; $('sub-works-empty').textContent = '添加并选择一个订阅后，在这里浏览作品。'; }
+  if ($('sub-filter-empty')) { $('sub-filter-empty').hidden = true; $('sub-filter-empty').textContent = '当前站点没有匹配的订阅。'; }
+  setSubMobilePanel('list');
+  syncSubSiteFilter();
   updateSubCounts();
 }
 
@@ -1640,6 +1733,18 @@ function bindSubscriptionEvents() {
     form.addEventListener('submit', (event) => {
       event.preventDefault();
       addSubscriptionFromForm().catch(reportError);
+    });
+  }
+  const siteSelect = $('sub-site-filter');
+  if (siteSelect) siteSelect.addEventListener('change', () => { applySubSiteFilter(siteSelect.value).catch(reportError); });
+  const backToList = $('btn-sub-back-to-list');
+  if (backToList) {
+    backToList.addEventListener('click', () => {
+      setSubMobilePanel('list');
+      const view = $('view-subscriptions');
+      if (view && typeof view.scrollIntoView === 'function') view.scrollIntoView({ block: 'start' });
+      const activeRow = document.querySelector('#sub-ul .sub-row.active .sub-row-main');
+      if (activeRow && typeof activeRow.focus === 'function') activeRow.focus({ preventScroll: true });
     });
   }
   const targetInput = $('sub-target');
