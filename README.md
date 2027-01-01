@@ -26,6 +26,7 @@ docker compose up -d --build
 | [订阅来源契约](docs/contracts/subscriptions.md) | Pixiv / Kemono·Pawchive 列表/详情/保存/修复任务、阶段与错误码 |
 | [变更记录](docs/changelog.md) | 近期版本记录与历史实现说明 |
 | [验收证据](docs/evidence.md) | R61.9/R61.10 的脱敏实测数据、截图/证据索引与结果 |
+| [移动端接入规格（Remote-only）](docs/mobile-client-api.md) | 手机客户端功能范围、连接/Profile、完整接口清单、数据模型、错误码与流程 |
 
 > 契约改动必须**同一提交**更新对应契约文档与测试；不再把长篇历史/用法堆回本 README。
 
