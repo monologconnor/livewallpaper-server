@@ -5,7 +5,7 @@
 ## R61.12（2027-01-02）ZIP 图包含 # / ? 文件名导致保存误判修复
 - `zip-archive.mjs` 的 `extOf()` 不再把 ZIP 条目名按 URL 的 `#`/`?` 截断，改为按最后一个小数点取扩展名；`4K#0037.jpg` 类图片不再被误判为“没有可提取的图片”。
 - 回归：`test/zip-archive.test.mjs` 覆盖含 `#`/`?` 的 JPG/PNG、legacy + streaming 双路径、自然排序与字节一致；`npm test` 14/14、`npm run lint` 27 files。
-- 影响：NAS 保存任务在 `archive_extract` 阶段原本报 `archive_invalid`（图包实际下载成功且含 42 张 JPG）；部署后需重试失败的保存任务。
+- 部署：已推送 `941c504` 并部署 NAS（新镜像 `sha256:e798d4ad…`；healthy/RestartCount=0）；重启后自动恢复的 2 个保存任务均 done（各 48 页、`archiveIncluded=true`）；重启时已有的 10 个失败任务未自动重跑，需重新保存。详见 `docs/evidence/R61.12.md`。
 
 ## R61.10（2026-12-29）WebUI 手机端减负 + 订阅按站点筛选
 - 手机顶栏非 sticky、工具条横向滚动；订阅站点下拉动态筛选；手机列表/作品单面板 + 切换订阅；桌面双栏不变。
