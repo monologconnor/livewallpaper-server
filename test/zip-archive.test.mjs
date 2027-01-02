@@ -107,3 +107,51 @@ test('安全/限额：路径穿越、加密、坏 CRC、条目数与解压上限
     await fs.rm(tmp, { recursive: true, force: true });
   }
 });
+
+
+test('回归：ZIP 条目名含 # / ? 的图片扩展名不被当成 URL 片段/查询（legacy + streaming，按自然排序保留）', async () => {
+  const entries = [
+    { name: 'pack/set#2.jpg', data: imgJpg('hash-2'), method: 0 },
+    { name: 'pack/set#10.jpg', data: imgJpg('hash-10'), method: 8 },
+    { name: 'pack/set#1.png', data: imgPng('hash-1'), method: 0 },
+    { name: 'pack/query?token=1.jpg', data: imgJpg('query-1'), method: 8 },
+    { name: 'pack/query?token=2.png', data: imgPng('query-2'), method: 0 },
+    { name: 'pack/plain-3.png', data: imgPng('plain-3'), method: 8 },
+    { name: 'pack/notes#1.txt', data: 'not image', method: 0 },
+  ];
+  const expected = [
+    'pack/plain-3.png',
+    'pack/query?token=1.jpg',
+    'pack/query?token=2.png',
+    'pack/set#1.png',
+    'pack/set#2.jpg',
+    'pack/set#10.jpg',
+  ];
+  const zip = buildTestZip(entries);
+
+  // legacy extractZipImages（内存路径）
+  const legacy = extractZipImages(zip);
+  assert.equal(legacy.imageEntryCount, 6);
+  assert.equal(legacy.images.length, 6);
+  assert.equal(legacy.ignoredEntries, 1);
+  assert.deepEqual(legacy.images.slice().sort((a, b) => compareArchiveNames(a.name, b.name)).map((img) => img.path), expected);
+
+  // streaming extractZipImagesToDir（落盘路径）
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'lw-zip-name-test-'));
+  try {
+    const zipPath = path.join(tmp, 'names.zip');
+    const outDir = path.join(tmp, 'out');
+    await fs.writeFile(zipPath, zip);
+    const streamed = await extractZipImagesToDir(zipPath, outDir, { maxEntries: 20, maxUncompressedBytes: 1024 * 1024 });
+    assert.equal(streamed.imageEntryCount, 6);
+    assert.equal(streamed.images.length, 6);
+    assert.equal(streamed.ignoredEntries, 1);
+    const sorted = streamed.images.slice().sort((a, b) => compareArchiveNames(a.name, b.name));
+    assert.deepEqual(sorted.map((img) => img.path), expected);
+    const byPath = new Map(streamed.images.map((img) => [img.path, img]));
+    assert.equal(Buffer.compare(await fs.readFile(byPath.get('pack/set#10.jpg').filePath), imgJpg('hash-10')), 0);
+    assert.equal(Buffer.compare(await fs.readFile(byPath.get('pack/query?token=2.png').filePath), imgPng('query-2')), 0);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
