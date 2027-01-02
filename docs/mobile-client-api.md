@@ -352,7 +352,7 @@ PixivBookmarksPage {
 | PATCH | `/api/subscriptions/:id` | `[桌面基线]` `{name?, enabled?, intervalMin?}`（`intervalMin` 5..10080；名≤40字符）→ `{subscription:Subscription}` |
 | DELETE | `/api/subscriptions/:id` | `[桌面基线]` `{deleted:true,id}`；不删除已保存到壁纸库的 Work/文件 |
 | POST | `/api/subscriptions/:id/sync` | `[桌面基线]` 立即同步 → `{ok:true,subscription,syncedAt,total,added,removed,truncated,skipped?}`；同步失败返回上游错误（缓存与 lastError 按服务端语义更新） |
-| GET | `/api/subscriptions/:id/works` | `[桌面基线]` 参数 `page`(≥1), `pageSize` 或 `size`(1..50，默认24), `q` 或 `query`(≤100字符，匹配 title/author/tags/sourceId), `hideR18=1`, `refresh=1`。返回 `WorksPage`；缓存缺失/TTL 到期且订阅启用会自动同步；自动同步失败但已有缓存返回旧缓存 `stale:true,error`；禁用且无缓存 `409 subscription_disabled`。分页/搜索都在服务端缓存上过滤后切片 |
+| GET | `/api/subscriptions/:id/works` | `[桌面基线]` 参数 `page`(≥1), `pageSize` 或 `size`(1..50，默认24), `q` 或 `query`(≤100字符，匹配 title/author/tags/sourceId), `hideR18=1`, `refresh=1`。返回 `WorksPage`；缓存缺失且启用会同步；TTL 到期且已有普通缓存时立即返回旧缓存（`stale:true,error:null`）并后台同步；显式 `refresh=1` 等待同步；站点迁移/旧缓存结构仍同步等待；禁用且无缓存 `409 subscription_disabled`。分页/搜索都在服务端缓存上过滤后切片 |
 | POST | `/api/subscriptions/:id/works/:sourceId/like` | `[桌面基线]` 保存到服务器壁纸库。Body `{allowR18?:boolean, force?:boolean}`，或 Header `X-Allow-R18: 1`；`force` 也可 query `?force=1` 用于已保存旧作品补全图包。返回 `200` 已保存或 `202` 异步排队（含 `jobId`、`job`、`progress`、`cancelable` 语义）；重复/已保存返回 `alreadySaved:true`（幂等） |
 | DELETE | `/api/subscriptions/:id/works/:sourceId/save` | `[桌面基线]` 取消喜欢并清除落盘 Work（有活动任务先取消；`?keepBookmark=1` 保留远端 Pixiv 收藏）→ 结果对象（含删除/清理结果） |
 

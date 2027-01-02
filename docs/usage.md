@@ -99,7 +99,7 @@ node server.mjs
 | `PIXIV_TIMEOUT_MS` / `PIXIV_IMAGE_TIMEOUT_MS` | `15000` / `30000` | 上游 JSON / 图片请求超时（ms） |
 | `PIXIV_MAX_RETRIES` / `PIXIV_RETRY_BASE_MS` | `2` / `400` | 瞬时失败（超时、429、5xx）有限重试次数 / 指数退避基数；429 遵守 Retry-After（有上限） |
 | `PIXIV_MAX_CONCURRENCY` / `PIXIV_MIN_INTERVAL_MS` | `2` / `150` | 上游并发上限 / 最小请求间隔（礼貌抓取，可按 NAS 出口调整） |
-| `PIXIV_CACHE_TTL_MS` | `600000` | 订阅作品缓存有效期（10 分钟）；到期浏览时自动同步（仅启用中的订阅） |
+| `PIXIV_CACHE_TTL_MS` | `600000` | 订阅作品缓存有效期（10 分钟）；到期且已有缓存时先返回旧缓存并后台同步（仅启用中的订阅；显式 refresh=1 等待同步） |
 | `PIXIV_MAX_WORKS` / `PIXIV_MAX_PAGES` / `PIXIV_MAX_PAGE_BYTES` | `300` / `200` / `50MB` | 单用户最多抓取作品数 / 单作品页数上限 / 单页图片大小上限 |
 | `PIXIV_SAVE_QUEUE_MAX` | `200` | 旧名（兼容）：每 Profile 保存（喜欢落盘）排队上限；新名 `SAVE_QUEUE_MAX` 优先 |
 | `SAVE_QUEUE_MAX` | `200`（1..1000；兼容旧名 `PIXIV_SAVE_QUEUE_MAX`） | 所有来源共享的每 Profile 保存队列上限（R59 20→200；每 Profile 同时 1 个 activeJob，等待队列可在队列面板取消/上移/置顶）；满返 429 `save_queue_full` 含上限 |
@@ -116,7 +116,7 @@ node server.mjs
 | `KEMONO_TIMEOUT_MS` / `KEMONO_IMAGE_TIMEOUT_MS` | `120000`（2 分钟；上限 `600000`） / `300000`（5 分钟；上限 `1800000`） | Kemono/Pawchive JSON API（详情/列表/sync/修复任务开始时详情等所有 API 请求）/ 图片（原图、缩略图、`/previews`、图包作品的直出图/修复页下载）单请求超时（ms）。R58.2 将 API 默认从 15s 提到 2 分钟（慢速代理偶发 >15s；可设 300000–600000，compose 已透传）；R58.1 图片默认 30s→5 分钟（真实 NAS ~95KB/s，1.8–2.2MB 原图需 20–25s+）；旧 Kemono 模式同适配器使用新默认，Pixiv 超时不变；API 超时/图片超时/归档超时互相独立 |
 | `KEMONO_MAX_RETRIES` / `KEMONO_RETRY_BASE_MS` / `KEMONO_RETRY_AFTER_MAX_MS` | `2` / `400` / `5000` | 瞬时失败（超时、429、5xx、网络错误）有限重试次数 / 指数退避基数 / Retry-After 上限（ms） |
 | `KEMONO_MAX_CONCURRENCY` / `KEMONO_MIN_INTERVAL_MS` | Pawchive：`3` / `1000`；旧 Kemono：`2` / `150` | 上游并发上限 / 最小请求间隔（ms）。**Pawchive 保持 ≤1 请求/秒、活跃 ≤5（R59 默认并发 1→3，env 上限 5；回退串行可设 1）**；所有 API/缩略图/原图都经同一 limiter（start-spacing + 并发）；普通/图包作品 pages 阶段用有界 worker 并行下载（结果按 index 归位、sha256 去重/顺序不变）；旧 Kemono 默认保持 2/150 |
-| `KEMONO_CACHE_TTL_MS` | `600000` | Kemono 订阅作品缓存有效期（10 分钟）；到期浏览时自动同步（仅启用中的订阅） |
+| `KEMONO_CACHE_TTL_MS` | `600000` | Kemono 订阅作品缓存有效期（10 分钟）；到期且已有缓存时先返回旧缓存并后台同步（仅启用中的订阅；显式 refresh=1 等待同步） |
 | `KEMONO_MAX_POSTS` | `500` | 单创作者最多缓存帖子/作品数（1–5000）；超出时标记 `truncated:true` |
 | `KEMONO_ASSUME_NSFW` | Pawchive：`0`（默认 SFW/封面自动显示）；旧 Kemono：`1`（默认 R-18 锁定） | 真实列表无 NSFW 标记时的默认：Pawchive 已改为**默认按 SFW 显示**（真实反馈全锁要逐个点太保守）；旧 Kemono 模式保持历史默认锁定。显式设 `1`/`true` 可在两种模式恢复默认锁定；显式设 `0`/`false/no/off` 关闭锁定；显式 `flags.nsfw:false/true` 始终优先 |
 | `KEMONO_MAX_PAGES` / `KEMONO_MAX_PAGE_BYTES` / `KEMONO_MAX_THUMB_BYTES` | `2000` / `50MB` / `15MB` | 单帖可保存图片页数上限（R61.9 调为默认 2000、上限 5000，仅 Kemono；真实 730 图大图包可保存；超出 `400 too_many_pages`）/ 单页图片大小上限 / 缩略图代理大小上限 |

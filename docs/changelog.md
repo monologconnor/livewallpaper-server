@@ -2,6 +2,11 @@
 
 > 近期记录由 Lead 维护；旧的长篇实现说明从原 README 保留在下方，不再作为新任务的完整阅读入口。
 
+## R61.13（2027-01-02）订阅浏览加速 A+B（stale-while-revalidate + Kemono 有界并发分页）
+- A `lib/subscriptions.mjs` `works()`：已有普通缓存且仅 TTL 过期、`enabled=true`、非显式 `refresh=1` → **立即返回旧缓存**（`stale:true`、`error:null`）并后台触发单飞 `sync`（复用 `_syncing`，连续页面请求/在飞同步只触发 1 次）；后台失败只写订阅 `lastError`，不向 works 抛错、无未处理拒绝；显式 `refresh=1` 仍同步等待且失败抛错；无缓存/`siteMismatch`/`archiveSchemaStale`/无有效 `fetchedAt` 仍同步等待。无冷却/长定时器/额外跨请求状态。
+- B `lib/sources/kemono.mjs` `fetchWorks`：官方分页在既有 `PoliteLimiter` 内按 `maxConcurrency`（Pawchive 默认 3/旧站 2）有界窗口并发预取（窗口 ≤ `maxConcurrency`；不降 `minInterval`、不绕过 limiter）；按 offset 升序合并，保持原有排序/去重/`maxWorks` 截断；空页/`offset_exceeded` 之后同窗口预取结果忽略，结束前致命错误上抛；`_doSync` 中 `resolveCreator` 与 `listWorks` 改用 `Promise.all` 并行，结果字段不变。
+- 回归：新增 `test/subscription-works-swr.test.mjs`（6 项）与 `test/kemono-pagination-concurrency.test.mjs`（7 项，本地 HTTP mock：并发 2–3/配置上限 2、空页/offset_exceeded/致命错误、排序去重、`maxWorks` 截断、默认限速参数不变）；`npm test` **27/27**、`npm run lint` **29 files OK**（原 27 + 新增测试 2；零依赖）。契约同步更新 `docs/contracts/subscriptions.md`；未改客户端/未部署。
+
 ## R61.12（2027-01-02）ZIP 图包含 # / ? 文件名导致保存误判修复
 - `zip-archive.mjs` 的 `extOf()` 不再把 ZIP 条目名按 URL 的 `#`/`?` 截断，改为按最后一个小数点取扩展名；`4K#0037.jpg` 类图片不再被误判为“没有可提取的图片”。
 - 回归：`test/zip-archive.test.mjs` 覆盖含 `#`/`?` 的 JPG/PNG、legacy + streaming 双路径、自然排序与字节一致；`npm test` 14/14、`npm run lint` 27 files。
