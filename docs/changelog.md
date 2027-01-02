@@ -5,7 +5,8 @@
 ## R61.13（2027-01-02）订阅浏览加速 A+B（stale-while-revalidate + Kemono 有界并发分页）
 - A `lib/subscriptions.mjs` `works()`：已有普通缓存且仅 TTL 过期、`enabled=true`、非显式 `refresh=1` → **立即返回旧缓存**（`stale:true`、`error:null`）并后台触发单飞 `sync`（复用 `_syncing`，连续页面请求/在飞同步只触发 1 次）；后台失败只写订阅 `lastError`，不向 works 抛错、无未处理拒绝；显式 `refresh=1` 仍同步等待且失败抛错；无缓存/`siteMismatch`/`archiveSchemaStale`/无有效 `fetchedAt` 仍同步等待。无冷却/长定时器/额外跨请求状态。
 - B `lib/sources/kemono.mjs` `fetchWorks`：官方分页在既有 `PoliteLimiter` 内按 `maxConcurrency`（Pawchive 默认 3/旧站 2）有界窗口并发预取（窗口 ≤ `maxConcurrency`；不降 `minInterval`、不绕过 limiter）；按 offset 升序合并，保持原有排序/去重/`maxWorks` 截断；空页/`offset_exceeded` 之后同窗口预取结果忽略，结束前致命错误上抛；`_doSync` 中 `resolveCreator` 与 `listWorks` 改用 `Promise.all` 并行，结果字段不变。
-- 回归：新增 `test/subscription-works-swr.test.mjs`（6 项）与 `test/kemono-pagination-concurrency.test.mjs`（7 项，本地 HTTP mock：并发 2–3/配置上限 2、空页/offset_exceeded/致命错误、排序去重、`maxWorks` 截断、默认限速参数不变）；`npm test` **27/27**、`npm run lint` **29 files OK**（原 27 + 新增测试 2；零依赖）。契约同步更新 `docs/contracts/subscriptions.md`；未改客户端/未部署。
+- 回归：新增 `test/subscription-works-swr.test.mjs`（6 项）与 `test/kemono-pagination-concurrency.test.mjs`（7 项，本地 HTTP mock：并发 2–3/配置上限 2、空页/offset_exceeded/致命错误、排序去重、`maxWorks` 截断、默认限速参数不变）；`npm test` **27/27**、`npm run lint` **29 files OK**（原 27 + 新增测试 2；零依赖）。契约同步更新 `docs/contracts/subscriptions.md`；未改客户端。
+- 部署与真实 NAS 验证（2027-01-02）：`2be29d6` 已推 `origin/main` 并部署（新镜像 `sha256:182178bd…`，healthy/RestartCount=0；`/data`、`/wallpapers` RW，`PIXIV_APP_MAX_PAGES=100` 保留；health 200）。同一 500 作品 Kemono 订阅：旧代码过期首开 75.1s；新代码首开 **167ms** 返回旧缓存（`stale:true`）、后台并发同步 **31.8s**、第二次 **120ms** 读新缓存（`stale:false`）。其他过期订阅：Kemono 75 作品首开 64ms/后台 12.7s/二次 42ms；Pixiv 75 作品首开 31ms/后台 11.8s/二次 22ms；Pixiv 60 作品首开 37ms/后台 6.2s/二次 22ms（期间一次 Pixiv 后台刷新遇瞬时 `upstream_unreachable`，随后重试成功，A 保证浏览不被阻塞）。详见 `docs/evidence/R61.13.md`。
 
 ## R61.12（2027-01-02）ZIP 图包含 # / ? 文件名导致保存误判修复
 - `zip-archive.mjs` 的 `extOf()` 不再把 ZIP 条目名按 URL 的 `#`/`?` 截断，改为按最后一个小数点取扩展名；`4K#0037.jpg` 类图片不再被误判为“没有可提取的图片”。
